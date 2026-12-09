@@ -1,30 +1,15 @@
 # BDF portable deployment, Windows integration and updates (BUILD-018)
 
-Status: implemented 2026-11-06 on `feat/build-018-portable-updates` (version 0.8.0); corrected 2026-11-07 after the independent
-review (findings R18-1 to R18-4, listed in [the evidence record](bdf-evidence/BUILD-018.md)). Locally tested; hosted checks and
-the real-Windows flows that need a disposable machine are listed there with what has and has not been run. No signed release
-has been published: see [Owner setup](#owner-setup-to-activate-production-releases).
+Status: implemented 2026-11-06 on `feat/build-018-portable-updates` (version 0.8.0); corrected 2026-11-07 after the independent review (findings R18-1 to R18-4, listed in [the evidence record](bdf-evidence/BUILD-018.md)). Locally tested; hosted checks and the real-Windows flows that need a disposable machine are listed there with what has and has not been run. No signed release has been published: see [Owner setup](#owner-setup-to-activate-production-releases).
 
 ## What a person gets
 
-* **The portable ZIP is the product.** Extract it anywhere you can write and open `bdf.exe`. No installer, no administrator
-  rights, nothing written outside the folder. `portable.txt` keeps settings, logs and recovery files in `BDFData` beside the
-  program; updates never touch that folder.
+* **The portable ZIP is the product.** Extract it anywhere you can write and open `bdf.exe`. No installer, no administrator rights, nothing written outside the folder. `portable.txt` keeps settings, logs and recovery files in `BDFData` beside the  program; updates never touch that folder.
 * **A green Update button** (top right of the window, beside the "b-tec Built" mark, which links to
-  <https://www.b-tec.org/bdf>) appears only when a newer, signed, applicable release is on offer. *Update* downloads and verifies
-  the whole package; *Close BDF and update* uses the normal close flow (Save / Don't save / Cancel for every unsaved document;
-  it never saves over an original by itself), then closes BDF, replaces the program, and opens BDF again with the documents
-  that were open. *Later* leaves everything alone. Automatic checks are on by default, cached (12 h) and backed off after
-  failures (1, 2, 4 … 24 h); a failed check is silent and never delays opening a PDF. Preferences has the off switch; Help ▸
-  Check for updates always asks.
-* **Optional Windows integration** (Preferences ▸ Windows integration): *Make BDF my default PDF app* registers this copy for
-  this Windows account (Open with, Default apps) and opens Windows' Default apps page, where the person confirms. BDF never
-  sets the default and never writes the protected `UserChoice`. *Remove Windows integration* removes only what this copy
-  registered; *Refresh* re-points a registration after the folder moved. An extracted copy never touches the registry.
-  The same action is also one click away: while Windows has not confirmed BDF as the default PDF app, a quiet *Make BDF the
-  default PDF app* link sits in a thin strip at the bottom right of the window (with or without a document open; the
-  strip is a panel of its own, so it takes room from the page and covers nothing). It runs exactly the Preferences action. Opening
-  Settings is not success: the link goes only when Windows itself reports BDF (this registered copy, or the installed BDF) as the
+  <https://www.b-tec.org/bdf>) appears only when a newer, signed, applicable release is on offer. *Update* downloads and verifies the whole package; *Close BDF and update* uses the normal close flow (Save / Don't save / Cancel for every unsaved document; it never saves over an original by itself), then closes BDF, replaces the program, and opens BDF again with the documents that were open. *Later* leaves everything alone. Automatic checks are on by default, cached (12 h) and backed off after failures (1, 2, 4 … 24 h); a failed check is silent and never delays opening a PDF. Preferences has the off switch; Help ▸ Check for updates always asks.
+* **Optional Windows integration** (Preferences ▸ Windows integration): *Make BDF my default PDF app* registers this copy for this Windows account (Open with, Default apps) and opens Windows' Default apps page, where the person confirms. BDF never sets the default and never writes the protected `UserChoice`. *Remove Windows integration* removes only what this copy registered; *Refresh* re-points a registration after the folder moved. An extracted copy never touches the registry.
+  The same action is also one click away: while Windows has not confirmed BDF as the default PDF app, a quiet *Make BDF the  default PDF app* link sits in a thin strip at the bottom right of the window (with or without a document open; the
+  strip is a panel of its own, so it takes room from the page and covers nothing). It runs exactly the Preferences action. Opening Settings is not success: the link goes only when Windows itself reports BDF (this registered copy, or the installed BDF) as the
   default, read again when BDF regains the focus. A cancelled choice or a failed registration leaves it in place. The registry is
   read at start, on regaining the focus and after a choice or removal, never per frame. A gear in the toolbar, between Document
   properties and Save, opens Preferences (Ctrl+,) with or without a document.
@@ -79,9 +64,7 @@ cargo xtask update-verify --release dist\release\bdf-update.json --zip dist\rele
 ```
 
 Upload `bdf-0.8.0-windows-x64-portable.zip`, `bdf-update.json` and `SHA256SUMS.txt` to the GitHub Release `v0.8.0` of
-`btecme/bdf`; BDF reads `https://github.com/btecme/bdf/releases/latest/download/bdf-update.json`. A published `latest` release
-is what people are offered, so publish last. Authenticode signing of the executables is separate and not required for updates
-(the update signature is the trust root); it is still worth doing so SmartScreen is quiet.
+`btecme/bdf`; BDF reads `https://github.com/btecme/bdf/releases/latest/download/bdf-update.json`. A published `latest` release is what people are offered, so publish last. Authenticode signing of the executables is separate and not required for updates (the update signature is the trust root); it is still worth doing so SmartScreen is quiet.
 
 ### Hosted build
 
