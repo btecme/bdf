@@ -945,9 +945,12 @@ pub(crate) fn body(ui: &mut egui::Ui, d: &mut FieldDraft, t: &crate::theme::Toke
     ui.add_space(6.0);
     let mut enter = false;
     // A locked field keeps its properties until it is unlocked (Acrobat greys them out).
-    let was_locked = d.original.as_ref().as_ref().is_some_and(|o| o.locked) && d.locked;
-    if was_locked {
-        ui.label(egui::RichText::new(tl!("This field is locked. Unlock it to change its properties.")).small().color(t.text_muted));
+    let initially_locked = d.original.as_ref().as_ref().is_some_and(|o| o.locked);
+    let was_locked = initially_locked && d.locked;
+    if initially_locked {
+        // Keep the controls stationary when unlocking hides the notice.
+        let notice = egui::RichText::new(tl!("This field is locked. Unlock it to change its properties.")).small().color(t.text_muted);
+        ui.add_visible(was_locked, egui::Label::new(notice));
     }
     ui.scope(|ui| {
         if was_locked {
