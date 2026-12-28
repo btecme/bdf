@@ -189,8 +189,24 @@ pub(crate) fn paint(ui: &egui::Ui, painter: &egui::Painter, page: usize, view: &
 }
 
 impl PdfCraftApp {
+    /// Shared by command, search and page-marking routes, including direct control calls.
+    pub(crate) fn check_redaction(&mut self) -> bool {
+        let Some((_, id)) = self.active_ids() else { return true };
+        let Some(doc) = self.session.get(id) else { return false };
+        match doc.check_redaction() {
+            Ok(()) => true,
+            Err(e) => {
+                self.notify_error(e);
+                false
+            }
+        }
+    }
+
     /// Mark every match of the search draft on every page; returns how many were marked.
     pub fn redact_search(&mut self) -> usize {
+        if !self.check_redaction() {
+            return 0;
+        }
         let Some((_, id)) = self.active_ids() else { return 0 };
         let Some(doc) = self.session.get(id) else { return 0 };
         let d = self.redact_search.clone();
@@ -221,14 +237,17 @@ impl PdfCraftApp {
             }
         }
         let n = edits.len();
-        if n > 0 {
-            self.apply_edit(Edit::Batch { label: "Mark for redaction".into(), edits });
+        if n > 0 && !self.apply_edit(Edit::Batch { label: "Mark for redaction".into(), edits }) {
+            return 0;
         }
         n
     }
 
     /// Mark the pages of the Redact pages draft.
     pub fn redact_pages(&mut self) {
+        if !self.check_redaction() {
+            return;
+        }
         let Some((i, id)) = self.active_ids() else { return };
         let Some(doc) = self.session.get(id) else { return };
         let n = doc.info.pages.len();

@@ -2129,6 +2129,14 @@ pub fn shortcuts(view: &mut DocView, ctx: &egui::Context) {
 const KEY_SCROLL_LINE: f32 = 40.0;
 
 pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
+    // The tool survives tab switches and can be chosen before opening a document. Refuse it
+    // before any canvas selection is turned into a mark, with the same guidance as commands.
+    if app.quick_tool == QuickTool::Redact
+        && let Some(error) = app.session.get(app.views[index].id).and_then(|doc| doc.check_redaction().err())
+    {
+        app.quick_tool = QuickTool::Select;
+        app.notify_error(error);
+    }
     let t = Tokens::get(ui.ctx());
     // Keyboard scrolling applies to this frame's page view only, never later.
     let key_scroll = std::mem::take(&mut app.views[index].key_scroll);
@@ -2437,6 +2445,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let mut field_props = false;
     let mut field_placed = false;
     let can_modify = doc.allows_modification();
+    let can_redact = can_modify && doc.check_redaction().is_ok();
     if preparing {
         crate::prepare::after_refresh(view, &form);
     } else {
@@ -2772,7 +2781,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
                     && crate::forms_ui::page_input(ui, &resp, &xf, i, info, &form, can_fill, view)
             };
             // Redact draws boxes off text; so does Highlight (an area highlight, as in Acrobat).
-            let area_tool = tool == QuickTool::Redact && can_modify || tool == QuickTool::Comment(comments::CommentTool::Highlight) && allowed;
+            let area_tool = tool == QuickTool::Redact && can_redact || tool == QuickTool::Comment(comments::CommentTool::Highlight) && allowed;
             let boxing = area_tool && {
                 let text = view.page_text(i);
                 let over_text = |p: Pos2| {
@@ -2984,7 +2993,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             }
             crate::image_pick::paint(painter, &xf, i, info, view);
             comments::page_after_text(&resp, &pcx, view);
-            if tool == QuickTool::Redact && can_modify {
+            if tool == QuickTool::Redact && can_redact {
                 crate::redact_ui::after_text(&resp, i, info, view);
             }
             if area_tool {

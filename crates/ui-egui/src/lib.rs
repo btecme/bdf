@@ -2561,6 +2561,11 @@ impl PdfCraftApp {
             }
             ("notice", Some(v)) => v.notice_dismissed = value == "off",
             ("quick", _) => {
+                if value == "redact"
+                    && let Some(doc) = self.active_ids().and_then(|(_, id)| self.session.get(id))
+                {
+                    doc.check_redaction().map_err(|e| e.to_string())?;
+                }
                 // `--quick select|hand|note|freetext|highlight|underline|strikeout|ink|line|arrow|square|circle`
                 self.quick_tool = match value {
                     "select" => QuickTool::Select,

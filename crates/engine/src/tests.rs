@@ -2626,6 +2626,8 @@ fn signing_saving_trusting_and_commenting_afterwards() {
     let sig = &doc.signatures[0];
     assert_eq!((sig.status, sig.page, sig.date.as_deref()), (SignatureStatus::Unknown, Some(1), Some("D:20270115080000Z")));
     assert_eq!(s.save_full_bytes(id).unwrap_err(), EditError::Signed);
+    assert_eq!(s.apply(id, security_test_redaction_mark()), Err(EditError::Redact(pdfcraft_redact::RedactError::Signed)));
+    assert_eq!(s.get(id).unwrap().redaction_marks(), 0);
     // Trusting the signer makes it valid; a later comment is permitted.
     s.set_trusted_certificates(vec![digital_id.certificate.clone()]);
     assert_eq!(s.get(id).unwrap().signatures[0].status, SignatureStatus::Valid);
@@ -5022,4 +5024,154 @@ fn rotated_text_and_pending_marks_are_preserved_when_verification_stops() {
     assert_eq!(doc.redaction_marks(), 2);
     assert!(doc.bytes == before);
     assert!(matches!(&doc.added[0].content, AddedContent::Text(t) if t.text == "Note" && t.rotation == 30.0));
+}
+
+fn security_test_redaction_mark() -> Edit {
+    let shape = Shape::Redact { quads: vec![rect_quad([10.0, 10.0, 80.0, 40.0])], overlay: String::new(), look: Default::default() };
+    Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: String::new() })
+}
+
+#[test]
+fn encrypted_redaction_is_refused_before_marks_even_for_owner() {
+    // Annotation permission and owner authentication do not make encrypted verification supported.
+    for (bits, password) in [(0, "open"), (1 << 5, "open"), (-1, "open"), (0, "owner")] {
+        let mut s = Session::new();
+        let id = s.open("restricted.pdf", None, protected("open", "owner", bits), Some(password)).unwrap();
+        let refusal = || if password == "open" && bits != -1 { EditError::RedactionRestricted } else { EditError::RedactionProtected };
+        let before = s.get(id).unwrap().bytes.clone();
+        assert_eq!(s.get(id).unwrap().check_redaction(), Err(refusal()));
+        for edit in [
+            security_test_redaction_mark(),
+            Edit::Batch { label: "Marks".into(), edits: vec![Edit::Batch { label: "Nested".into(), edits: vec![security_test_redaction_mark()] }] },
+            Edit::ApplyRedactions { pages: None },
+        ] {
+            assert_eq!(s.apply(id, edit), Err(refusal()));
+            let doc = s.get(id).unwrap();
+            assert_eq!(doc.redaction_marks(), 0);
+            assert!(!doc.dirty);
+            assert!(doc.can_undo().is_none());
+            assert_eq!(doc.bytes, before);
+            assert!(doc.security_summary().is_some());
+        }
+        // Tool commands must be discoverable so their early, specific refusal can be shown.
+        for command in ["redact.mark", "redact.pages", "redact.search"] {
+            assert!(commands::is_enabled(commands::command(command).unwrap(), &s, Some(id)));
+        }
+    }
+    let message = EditError::RedactionRestricted.to_string();
+    for hint in [
+        "author restricted editing",
+        "permissions password",
+        "Document Properties > Security > Remove security",
+        "save and reopen",
+        "Nothing changed",
+    ] {
+        assert!(message.contains(hint), "{message}");
+    }
+}
+
+#[test]
+fn redaction_requires_saved_unencrypted_copy_not_just_permissions_unlock() {
+    let mut s = Session::new();
+    let id = s.open("restricted.pdf", None, protected("open", "owner", 0), Some("open")).unwrap();
+    assert_eq!(s.unlock(id, "open"), Err(EditError::WrongPassword));
+    assert!(matches!(s.apply(id, Edit::RemoveProtection), Err(EditError::NotPermitted(_))));
+    s.unlock(id, "owner").unwrap();
+    assert_eq!(s.get(id).unwrap().check_redaction(), Err(EditError::RedactionProtected));
+    // A batch cannot lift restrictions and add marks behind the preflight.
+    assert_eq!(
+        s.apply(id, Edit::Batch { label: "Remove and mark".into(), edits: vec![Edit::RemoveProtection, security_test_redaction_mark()] }),
+        Err(EditError::RedactionProtected)
+    );
+    s.apply(id, Edit::RemoveProtection).unwrap();
+    assert_eq!(s.get(id).unwrap().check_redaction(), Err(EditError::RedactionProtected));
+    let bytes = s.save_bytes(id).unwrap();
+    let copy = s.open("working-copy.pdf", None, bytes, None).unwrap();
+    assert!(s.get(copy).unwrap().check_redaction().is_ok());
+    s.apply(copy, security_test_redaction_mark()).unwrap();
+    assert_eq!(s.get(copy).unwrap().redaction_marks(), 1);
+}
+
+#[test]
+fn pending_protection_and_imported_redactions_obey_preflight() {
+    let (mut s, id) = session_with(1);
+    assert_eq!(
+        s.apply(
+            id,
+            Edit::Batch {
+                label: "Protect and mark".into(),
+                edits: vec![Edit::Protect(protection(Some("open"), Some("owner"))), security_test_redaction_mark()],
+            }
+        ),
+        Err(EditError::RedactionProtected)
+    );
+    assert!(s.get(id).unwrap().security_summary().is_none());
+    assert!(!s.get(id).unwrap().dirty);
+    s.apply(id, Edit::Protect(protection(Some("open"), Some("owner")))).unwrap();
+    assert_eq!(s.apply(id, security_test_redaction_mark()), Err(EditError::RedactionProtected));
+    let undo = s.get(id).unwrap().can_undo().map(str::to_owned);
+    let mark = br#"<xfdf><annots><redact page="0" name="mark" rect="10,10,80,40" /></annots></xfdf>"#;
+    assert_eq!(s.apply(id, Edit::ImportData { name: "marks.xfdf".into(), bytes: Arc::new(mark.to_vec()) }), Err(EditError::RedactionProtected));
+    assert_eq!(s.get(id).unwrap().redaction_marks(), 0);
+    assert_eq!(s.get(id).unwrap().can_undo(), undo.as_deref());
+    let comment = br#"<xfdf><annots><text page="0" name="note" rect="10,10,40,40"><contents>Note</contents></text></annots></xfdf>"#;
+    s.apply(id, Edit::ImportData { name: "notes.xfdf".into(), bytes: Arc::new(comment.to_vec()) }).unwrap();
+    assert_eq!(s.get(id).unwrap().redaction_marks(), 0);
+    // Other edits and the password protection are unaffected.
+    s.apply(id, Edit::SetInfo { key: "Title".into(), value: "Working".into() }).unwrap();
+    let bytes = s.save_bytes(id).unwrap();
+    assert!(pdfcraft_cos::Document::open(bytes.clone()).is_err());
+    assert!(pdfcraft_cos::Document::open_with_password(bytes, Some("open")).unwrap().security().is_some());
+}
+
+#[test]
+fn statement_redaction_preserves_the_other_page_render() {
+    use pdfcraft_cos::{Dict, Document as Pdf, Object, Stream};
+    let mut pdf = Pdf::open(Arc::new(fixture(2))).unwrap();
+    let mut image = Dict::new();
+    image.set(b"Subtype".to_vec(), Object::name("Image"));
+    image.set(b"Width".to_vec(), Object::Int(2));
+    image.set(b"Height".to_vec(), Object::Int(1));
+    image.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
+    image.set(b"BitsPerComponent".to_vec(), Object::Int(8));
+    let logo = pdf.add(Object::Stream(Stream::flate(image, &[240, 10, 20, 10, 20, 240])));
+    let resource = |name: &[u8], id| {
+        let mut xo = Dict::new();
+        xo.set(name.to_vec(), Object::Ref(id));
+        let mut res = Dict::new();
+        res.set(b"XObject".to_vec(), Object::Dict(xo));
+        res.set(b"Font".to_vec(), pdfcraft_cos::Lexer::new(b"<< /F1 3 0 R >>", 0).object().unwrap());
+        res
+    };
+    let mut form = Dict::new();
+    form.set(b"Subtype".to_vec(), Object::name("Form"));
+    form.set(b"BBox".to_vec(), Object::Array([0, 0, 200, 300].into_iter().map(Object::Int).collect()));
+    form.set(b"Resources".to_vec(), Object::Dict(resource(b"Brand", logo)));
+    let header = pdf.add(Object::Stream(Stream::flate(form, b"q 40 0 0 20 20 90 cm /Brand Do Q")));
+    let pages = pdfcraft_model::pages(&pdf);
+    for (i, res, data) in [
+        (0, resource(b"Logo", logo), b"q 40 0 0 20 20 90 cm /Logo Do Q BT /F1 10 Tf 70 100 Td (BILL1234) Tj ET".as_slice()),
+        (1, resource(b"Header", header), b"/Header Do BT /F1 10 Tf 70 100 Td (Summary) Tj ET"),
+    ] {
+        let stream = pdf.add(Object::Stream(Stream::flate(Dict::new(), data)));
+        pdf.update_dict(pages[i].obj, |p| {
+            p.set(b"Resources".to_vec(), Object::Dict(res));
+            p.set(b"Contents".to_vec(), Object::Ref(stream));
+        })
+        .unwrap();
+    }
+    let mut s = Session::new();
+    let bytes = pdfcraft_cos::write_full(&pdf, &Default::default()).unwrap();
+    let id = s.open("statement.pdf", None, Arc::new(bytes), None).unwrap();
+    assert_eq!(page_texts(&s, id), ["BILL1234", "Summary"]);
+    let before = shown(&s, id, 1);
+    assert!(before.rgba.as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[1] < 40 && p[2] < 40));
+    let shape = Shape::Redact { quads: vec![rect_quad([10., 80., 150., 120.])], overlay: String::new(), look: Default::default() };
+    let mark = NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: String::new() };
+    s.apply(id, Edit::AddAnnotation(mark)).unwrap();
+    s.apply(id, Edit::ApplyRedactions { pages: None }).unwrap();
+    let bytes = s.save_bytes(id).unwrap();
+    let result = s.open("verified.pdf", None, bytes, None).unwrap();
+    assert_eq!(page_texts(&s, result), ["", "Summary"]);
+    assert!(before.rgba == shown(&s, result, 1).rgba);
 }
