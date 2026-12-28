@@ -103,8 +103,9 @@ pub(crate) fn clean(
     stream: Option<(ObjRef, ObjRef)>,
     changed: &HashSet<i64>,
     empty: &HashSet<i64>,
+    removed: &[ObjRef],
 ) -> Result<usize, pdfcraft_cos::CosError> {
-    if changed.is_empty() && stream.is_none() {
+    if changed.is_empty() && stream.is_none() && removed.is_empty() {
         return Ok(0);
     }
     let Some(root) = doc
@@ -113,6 +114,14 @@ pub(crate) fn clean(
         .and_then(|c| c.get(b"StructTreeRoot").map(|s| doc.resolve(s)).and_then(|s| s.as_dict().cloned()))
     else {
         return Ok(0);
+    };
+    // OBJR children belong to annotations, independent of marked-content IDs.
+    let removed_child = |doc: &Document, child: &Object| {
+        !removed.is_empty()
+            && doc
+                .resolve(child)
+                .as_dict()
+                .is_some_and(|d| d.name(b"Type") == Some(b"OBJR") && d.reference(b"Obj").is_some_and(|r| removed.contains(&r)))
     };
     // Indirect elements with the page they inherit.
     let mut todo: Vec<(Object, Option<ObjRef>)> = root.get(b"K").map(|k| vec![(k.clone(), None)]).unwrap_or_default();
@@ -142,7 +151,7 @@ pub(crate) fn clean(
                     },
                     None => Vec::new(),
                 };
-                let sensitive = kids.iter().any(|x| mcid_of(doc, x, pg, page, stream).is_some_and(|m| changed.contains(&m)));
+                let sensitive = kids.iter().any(|x| removed_child(doc, x) || mcid_of(doc, x, pg, page, stream).is_some_and(|m| changed.contains(&m)));
                 let remap = stream.is_some() && kids.iter().any(|x| mcid_of(doc, x, pg, page, stream).is_some());
                 if sensitive || remap {
                     hits.push((r, d.clone(), pg, sensitive));
@@ -164,7 +173,7 @@ pub(crate) fn clean(
         let mut keep = Vec::new();
         for mut kid in list {
             let mcid = mcid_of(doc, &kid, pg, page, stream);
-            if mcid.is_some_and(|m| empty.contains(&m)) {
+            if removed_child(doc, &kid) || mcid.is_some_and(|m| empty.contains(&m)) {
                 continue;
             }
             if let Some((original, replacement)) = stream.filter(|_| mcid.is_some()) {
@@ -186,7 +195,7 @@ pub(crate) fn clean(
         }
         doc.update_dict(r, |e| {
             if sensitive {
-                for key in [&b"Alt"[..], b"ActualText", b"E"] {
+                for key in [&b"Alt"[..], b"ActualText", b"E", b"T"] {
                     e.remove(key);
                 }
             }

@@ -52,11 +52,27 @@ pub(crate) fn verified(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 
 
 /// Keep the appearance of shared images consistent across pages.
 pub(crate) fn shared(doc: &Document, s: &Stream) -> Option<Stream> {
-    if scan::compressed(doc, s).is_none() {
-        return Some(s.clone());
-    }
     let (dict, data, _, _, _, _) = raster(doc, s)?;
-    Some(Stream::flate(dict, &data))
+    // Retain display parameters, not private stream entries.
+    let mut clean = Dict::new();
+    for key in [
+        b"Type".as_slice(),
+        b"Subtype",
+        b"Width",
+        b"Height",
+        b"ColorSpace",
+        b"BitsPerComponent",
+        b"ImageMask",
+        b"Decode",
+        b"Interpolate",
+        b"Intent",
+        b"OC",
+    ] {
+        if let Some(v) = dict.get(key) {
+            clean.set(key.to_vec(), v.clone());
+        }
+    }
+    Some(Stream::flate(clean, &data))
 }
 
 fn raster(doc: &Document, s: &Stream) -> Option<(Dict, Vec<u8>, usize, usize, usize, usize)> {

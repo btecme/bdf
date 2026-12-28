@@ -192,47 +192,54 @@ fn fresh_name(scope: &mut Scope<'_>, xobjects: &Dict) -> Vec<u8> {
 /// Drop every `replaced` resource name whose `Do` no longer appears in the rewritten `content`,
 /// so a full-rewrite save stops reaching the original image or form it named. A name that some
 /// surviving `Do` still draws (the same image shown again outside a mark) is kept.
-pub(crate) fn prune(xo: &mut Dict, replaced: &[Vec<u8>], content: &[Vec<u8>]) {
+pub(crate) fn prune(doc: &Document, xo: &mut Dict, replaced: &[Vec<u8>], content: &[Vec<u8>]) {
     if replaced.is_empty() {
         return;
     }
-    let joined = Pieces::join(content);
-    let ops = joined.parse().ops;
-    let still_drawn = |n: &[u8]| ops.iter().any(|op| op.is("Do") && op.name(0) == Some(n));
-    for n in replaced {
-        if !still_drawn(n) {
-            xo.remove(n);
+    // Only remove names proved unused. The final resource pass checks unresolved cases.
+    if let Some(used) = draws(doc, content, xo) {
+        for name in replaced {
+            if !used.contains(name) {
+                xo.remove(name);
+            }
         }
     }
 }
 
-/// Whether `content` draws the XObject `name` of the resource dictionary `xo`: directly, or
-/// through a form that has no /Resources of its own (such a form draws through its caller's).
-/// `None` when that cannot be told (a form that will not decode, or nesting past the limit).
-pub(crate) fn content_draws(doc: &Document, content: &[Vec<u8>], xo: &Dict, name: &[u8], depth: usize, seen: &mut HashSet<ObjRef>) -> Option<bool> {
-    let joined = Pieces::join(content);
-    let ops = joined.parse().ops;
-    for op in ops.iter().filter(|op| op.is("Do")) {
-        let Some(n) = op.name(0) else { continue };
-        if n == name {
-            return Some(true);
-        }
-        let Some(r) = xo.get(n).and_then(Object::as_ref) else { continue };
-        let obj = doc.get(r);
-        let Object::Stream(s) = &*obj else { continue };
-        if s.dict.get(b"Subtype").is_none_or(|o| doc.resolve(o).as_name() != Some(b"Form")) || s.dict.contains(b"Resources") || !seen.insert(r) {
-            continue;
-        }
-        if depth >= MAX_DEPTH {
+/// Names drawn in one resource context, including calls through resource-less forms.
+pub(super) fn draws(doc: &Document, content: &[Vec<u8>], xo: &Dict) -> Option<HashSet<Vec<u8>>> {
+    fn visit(doc: &Document, data: &[Vec<u8>], xo: &Dict, active: &mut HashSet<ObjRef>, used: &mut HashSet<Vec<u8>>) -> Option<()> {
+        let parsed = Pieces::join(data).parse();
+        if parsed.skipped != 0 || active.len() > MAX_DEPTH {
             return None;
         }
-        let Ok(data) = s.decoded() else { return None };
-        match content_draws(doc, std::slice::from_ref(&data), xo, name, depth + 1, seen) {
-            Some(false) => {}
-            other => return other,
+        for op in parsed.ops.iter().filter(|op| op.is("Do")) {
+            let name = op.name(0)?;
+            let r = xo.reference(name)?;
+            if active.contains(&r) {
+                return None;
+            }
+            if !used.insert(name.to_vec()) {
+                continue;
+            }
+            let obj = doc.get(r);
+            let Object::Stream(s) = &*obj else { return None };
+            let subtype = doc.resolve(s.dict.get(b"Subtype")?);
+            match subtype.as_name()? {
+                b"Form" if !s.dict.contains(b"Resources") => {
+                    active.insert(r);
+                    visit(doc, &[s.decoded_strict().ok()?], xo, active, used)?;
+                    active.remove(&r);
+                }
+                b"Form" | b"Image" => {}
+                _ => return None,
+            }
         }
+        Some(())
     }
-    Some(false)
+    let mut used = HashSet::new();
+    visit(doc, content, xo, &mut HashSet::new(), &mut used)?;
+    Some(used)
 }
 
 /// Unlink the XObjects a rewrite dropped or replaced (`doomed`) from every page-tree resource
@@ -284,28 +291,18 @@ pub(crate) fn unlink_doomed(doc: &mut Document, doomed: &[ObjRef]) -> Result<(),
         if names.is_empty() {
             continue;
         }
-        let mut contents = Vec::with_capacity(users.len());
+        let mut used = HashSet::new();
         for user in &users {
             let page = doc.get(*user).as_dict().cloned().unwrap_or_default();
-            // A page whose content cannot be read may still draw the name: fail closed.
-            contents.push(page_streams(doc, &page, index.get(user).copied().unwrap_or(0))?.1);
+            let pi = index.get(user).copied().unwrap_or(0);
+            let data = page_streams(doc, &page, pi)?.1;
+            used.extend(draws(doc, &data, &xo).ok_or(RedactError::Unsupported(pi + 1))?);
         }
         let mut pruned = false;
         for n in names {
-            let mut drawn = Some(false);
-            for content in &contents {
-                drawn = content_draws(doc, content, &xo, &n, 0, &mut HashSet::new());
-                if drawn != Some(false) {
-                    break;
-                }
-            }
-            match drawn {
-                Some(true) => {}
-                Some(false) => {
-                    xo.remove(&n);
-                    pruned = true;
-                }
-                None => return Err(RedactError::Residue(1)),
+            if !used.contains(&n) {
+                xo.remove(&n);
+                pruned = true;
             }
         }
         if pruned {
@@ -1006,11 +1003,11 @@ fn xobject(
                 for alias in aliases {
                     xo.remove(&alias);
                 }
-                if let Some(d) = &new_data {
-                    prune(&mut xo, &inner.replaced, std::slice::from_ref(d));
-                }
                 for (n, r) in &inner.xobjects {
                     xo.set(n.clone(), Object::Ref(*r));
+                }
+                if let Some(d) = &new_data {
+                    prune(doc, &mut xo, &inner.replaced, std::slice::from_ref(d));
                 }
                 res.set(b"XObject".to_vec(), Object::Dict(xo));
                 dict.set(b"Resources".to_vec(), Object::Dict(res));
