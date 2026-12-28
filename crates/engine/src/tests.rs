@@ -4957,3 +4957,69 @@ fn redaction_edit_transaction() {
     assert_eq!((doc.can_undo().map(str::to_owned), doc.can_redo().map(str::to_owned), doc.content_id(), doc.edit_generation()), history);
     assert_eq!(page_texts(&s, id), ["Page 1"]);
 }
+
+#[test]
+fn rotated_text_round_trips_and_partial_marks_match_a_blank_page() {
+    for (degrees, rotation) in [(90, 33.0), (180, 90.0), (270, 217.5), (90, 315.0)] {
+        let (mut s, id) = rotated_blank(degrees);
+        let text = AddedText { rect: [60.0, 60.0, 140.0, 120.0], size: 32.0, text: "M".into(), rotation, ..Default::default() };
+        s.apply(id, Edit::AddText { page: 0, text }).unwrap();
+        let bytes = s.save_bytes(id).unwrap();
+        let id = s.open("text.pdf", None, bytes, None).unwrap();
+        let AddedContent::Text(mut item) = s.get(id).unwrap().added[0].content.clone() else { panic!() };
+        assert_eq!(item.rotation, rotation);
+        item.text = "W".into();
+        s.apply(id, Edit::UpdateContent { page: 0, index: 0, content: AddedContent::Text(item) }).unwrap();
+        assert_eq!(page_texts(&s, id), ["W"]);
+        s.undo(id).unwrap();
+        assert_eq!(page_texts(&s, id), ["M"]);
+        s.redo(id).unwrap();
+        let bytes = s.save_bytes(id).unwrap();
+        let id = s.open("retyped.pdf", None, bytes, None).unwrap();
+        assert!(matches!(&s.get(id).unwrap().added[0].content, AddedContent::Text(t) if t.rotation == rotation && t.text == "W"));
+        assert_eq!(page_texts(&s, id), ["W"]);
+
+        // Centre a small mark on an actual ink pixel. Most of the letter lies outside it.
+        let before = render_page(&s, id);
+        let ink: Vec<_> = before.rgba.chunks_exact(4).enumerate().filter(|(_, p)| p[0] < 64).map(|(i, _)| i as u32).collect();
+        assert!(ink.len() > 100);
+        let pixel = ink[ink.len() / 2];
+        let x = (f64::from(pixel % before.width) + 0.5) / 2.0;
+        let y = (f64::from(pixel / before.width) + 0.5) / 2.0;
+        let rect = displayed_rect(&s.get(id).unwrap().info.pages[0], x, y, 3.0, 3.0);
+        let apply = |session: &mut Session, doc| {
+            let shape = Shape::Redact { quads: vec![rect_quad(rect)], overlay: String::new(), look: Default::default() };
+            let mark = NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: String::new() };
+            session.apply(doc, Edit::AddAnnotation(mark)).unwrap();
+            session.apply(doc, Edit::ApplyRedactions { pages: None }).unwrap();
+            let saved = session.save_bytes(doc).unwrap();
+            assert!(!saved.windows(8).any(|w| w == b"/PCAdded"));
+            session.open("result.pdf", None, saved, None).unwrap()
+        };
+        let result = apply(&mut s, id);
+        assert!(s.get(result).unwrap().added.is_empty());
+        assert_eq!(page_texts(&s, result), [""]);
+        let (mut control, blank) = rotated_blank(degrees);
+        let expected = apply(&mut control, blank);
+        assert!(render_page(&s, result).rgba == render_page(&control, expected).rgba, "page {degrees}, text {rotation}");
+    }
+}
+
+#[test]
+fn rotated_text_and_pending_marks_are_preserved_when_verification_stops() {
+    let page = one_line_page("/ExtGState << /GS1 << /Type /ExtGState /Font [4 0 R 16] >> >>", "BT /GS1 gs 20 150 Td (Sample) Tj ET");
+    let mut s = Session::new();
+    let id = s.open("sample.pdf", None, Arc::new(page), None).unwrap();
+    let text = AddedText { rect: [50.0, 40.0, 150.0, 80.0], text: "Note".into(), rotation: 30.0, ..Default::default() };
+    s.apply(id, Edit::AddText { page: 0, text }).unwrap();
+    mark_shown_text(&mut s, id, "Sample");
+    let shape = Shape::Redact { quads: vec![rect_quad([30.0, 25.0, 165.0, 115.0])], overlay: String::new(), look: Default::default() };
+    let mark = NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: String::new() };
+    s.apply(id, Edit::AddAnnotation(mark)).unwrap();
+    let before = s.get(id).unwrap().bytes.clone();
+    assert!(matches!(s.apply(id, Edit::ApplyRedactions { pages: None }), Err(EditError::Redact(_))));
+    let doc = s.get(id).unwrap();
+    assert_eq!(doc.redaction_marks(), 2);
+    assert!(doc.bytes == before);
+    assert!(matches!(&doc.added[0].content, AddedContent::Text(t) if t.text == "Note" && t.rotation == 30.0));
+}

@@ -542,3 +542,40 @@ fn the_right_click_menu_duplicates_turns_pastes_and_deletes_text_boxes() {
     h.run_steps(3);
     assert_eq!(texts(&h).len(), 2);
 }
+
+#[test]
+fn rotated_text_copies_are_redacted_together_after_reopening() {
+    use pdfcraft_engine::{Edit, NewAnnotation, Session, Shape, Style, rect_quad};
+    let blank = Session::new().create_blank(300.0, 400.0, 1).unwrap();
+    let mut h = harness_bytes((*blank).clone());
+    let rect = add_text(&mut h, "Sample", 180.0);
+    let center = item_on_screen(&h, rect).center();
+    right_click(&mut h, center);
+    h.get_by_label_contains("Rotate Clockwise").click();
+    h.run_steps(3);
+    right_click(&mut h, center);
+    h.get_by_label_contains("Duplicate").click();
+    h.run_steps(3);
+    h.event(egui::Event::Copy);
+    h.run_steps(2);
+    h.event(egui::Event::Paste("Sample".into()));
+    h.run_steps(3);
+    assert_eq!(rotations(&h), [270.0; 3]);
+
+    let app = h.state();
+    let bytes = app.session.save_bytes(app.views[0].id).unwrap();
+    let mut session = Session::new();
+    let id = session.open("copies.pdf", None, bytes, None).unwrap();
+    assert_eq!(session.get(id).unwrap().added.len(), 3);
+    let shape = Shape::Redact { quads: vec![rect_quad([100.0, 60.0, 205.0, 355.0])], overlay: String::new(), look: Default::default() };
+    let mark = NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: String::new() };
+    session.apply(id, Edit::AddAnnotation(mark)).unwrap();
+    session.apply(id, Edit::ApplyRedactions { pages: None }).unwrap();
+    let saved = session.save_bytes(id).unwrap();
+    assert!(!saved.windows(8).any(|w| w == b"/PCAdded"));
+    let result = session.open("result.pdf", None, saved.clone(), None).unwrap();
+    assert!(session.get(result).unwrap().added.is_empty());
+    let mut renderer = pdfcraft_render::PageRenderer::new(saved, Default::default());
+    let page = renderer.render(pdfcraft_render::RenderRequest { page: 0, kind: pdfcraft_render::RequestKind::Text, ..Default::default() });
+    assert!(page.text.unwrap().glyphs.is_empty());
+}
