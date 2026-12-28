@@ -4981,7 +4981,7 @@ fn rotated_text_round_trips_and_partial_marks_match_a_blank_page() {
 
         // Centre a small mark on an actual ink pixel. Most of the letter lies outside it.
         let before = render_page(&s, id);
-        let ink: Vec<_> = before.rgba.chunks_exact(4).enumerate().filter(|(_, p)| p[0] < 64).map(|(i, _)| i as u32).collect();
+        let ink: Vec<_> = before.rgba.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[0] < 64).map(|(i, _)| i as u32).collect();
         assert!(ink.len() > 100);
         let pixel = ink[ink.len() / 2];
         let x = (f64::from(pixel % before.width) + 0.5) / 2.0;
