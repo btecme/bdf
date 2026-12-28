@@ -741,10 +741,11 @@ pub(crate) fn body(
             });
             // Windows says which drivers can't print two-sided as they're asked; they keep their
             // own setting, even when Two-sided is Off.
-            if let Some(p) = d.printers.iter().find(|p| d.printer.as_ref() == Some(&p.name))
-                && p.two_sided == Some(false)
-            {
-                ui.label(egui::RichText::new(tl!("This printer's driver doesn't take two-sided settings from other programs, so its own setting applies. Change it in Properties…")).small().color(t.text_muted));
+            // Keep the actions in place when switching from a driver with this notice to PDF.
+            if d.printers.iter().any(|p| p.two_sided == Some(false)) {
+                let show = d.printers.iter().any(|p| d.printer.as_ref() == Some(&p.name) && p.two_sided == Some(false));
+                let notice = egui::RichText::new(tl!("This printer's driver doesn't take two-sided settings from other programs, so its own setting applies. Change it in Properties…")).small().color(t.text_muted);
+                crate::widgets::dialog_notice(ui, show, notice);
             }
             if d.printer.as_deref() == Some(crate::web_print::BROWSER_PRINTER) {
                 ui.label(egui::RichText::new(tl!("Copies, two-sided printing and colour are chosen in the browser's print dialog.")).small().color(t.text_muted));

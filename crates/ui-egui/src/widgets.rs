@@ -46,6 +46,16 @@ pub fn show_modal<R>(ctx: &egui::Context, id: &str, content: impl FnOnce(&mut eg
     })
 }
 
+/// Reserve a notice's wrapped size without exposing inactive text to assistive technology.
+pub(crate) fn dialog_notice(ui: &mut egui::Ui, active: bool, notice: egui::RichText) {
+    if active {
+        ui.label(notice);
+    } else {
+        let galley = egui::WidgetText::from(notice).into_galley(ui, None, ui.available_width(), egui::TextStyle::Small);
+        ui.allocate_space(galley.size());
+    }
+}
+
 /// A content-sized, right-aligned dialog row. Centering in an unbounded
 /// available height makes an auto-sized modal grow again on every frame.
 pub(crate) fn dialog_buttons_right<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {

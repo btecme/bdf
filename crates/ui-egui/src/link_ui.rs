@@ -305,7 +305,7 @@ pub(crate) fn body(ui: &mut egui::Ui, d: &mut LinkDraft, pages: usize, t: &Token
     if !d.preserve_action {
         // Keep the action row in place as the address becomes valid.
         let hint = egui::RichText::new(tl!("Type the web address.")).small().color(t.text_faint);
-        ui.add_visible(!ok, egui::Label::new(hint));
+        crate::widgets::dialog_notice(ui, !ok, hint);
     }
     ui.add_space(12.0);
     let (mut a, mut c) = (false, false);

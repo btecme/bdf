@@ -950,7 +950,7 @@ pub(crate) fn body(ui: &mut egui::Ui, d: &mut FieldDraft, t: &crate::theme::Toke
     if initially_locked {
         // Keep the controls stationary when unlocking hides the notice.
         let notice = egui::RichText::new(tl!("This field is locked. Unlock it to change its properties.")).small().color(t.text_muted);
-        ui.add_visible(was_locked, egui::Label::new(notice));
+        crate::widgets::dialog_notice(ui, was_locked, notice);
     }
     ui.scope(|ui| {
         if was_locked {
