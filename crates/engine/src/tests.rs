@@ -5175,3 +5175,35 @@ fn statement_redaction_preserves_the_other_page_render() {
     assert_eq!(page_texts(&s, result), ["", "Summary"]);
     assert!(before.rgba == shown(&s, result, 1).rgba);
 }
+
+#[test]
+fn redaction_preserves_text_pixels_across_font_and_line_changes() {
+    use pdfcraft_cos::{Dict, Document as Pdf, ObjRef, Object, Stream};
+    let mut pdf = Pdf::open(Arc::new(fixture(2))).unwrap();
+    let body = b"BT /F1 12 Tf 15 TL 10 150 Td (Left) Tj -1 Tc [(  )] TJ 0 Tc (123) Tj /F1 16 Tf 80 Tz [(4) -45 (5)] TJ /F1 12 Tf 100 Tz (67) Tj [(   ) -30 (Right)] TJ (Next line) ' ET";
+    pdf.set(ObjRef::new(5, 0), Object::Stream(Stream::flate(Dict::new(), body)));
+    let mut s = Session::new();
+    let bytes = pdfcraft_cos::write_full(&pdf, &Default::default()).unwrap();
+    let id = s.open("layout.pdf", None, Arc::new(bytes), None).unwrap();
+    let before = render_page(&s, id);
+    let other = shown(&s, id, 1);
+    let shape = Shape::Redact { quads: vec![rect_quad([34., 146., 86., 164.])], overlay: String::new(), look: Default::default() };
+    let mark = NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: String::new() };
+    s.apply(id, Edit::AddAnnotation(mark)).unwrap();
+    s.apply(id, Edit::ApplyRedactions { pages: None }).unwrap();
+    let bytes = s.save_bytes(id).unwrap();
+    let result = s.open("layout-result.pdf", None, bytes, None).unwrap();
+    let after = render_page(&s, result);
+    let text = &page_texts(&s, result)[0];
+    assert!(text.contains("Left") && text.contains("Right") && text.contains("Next line") && !text.contains(|c: char| c.is_ascii_digit()), "{text}");
+    assert!(other.rgba == shown(&s, result, 1).rgba);
+    let mut ink = 0;
+    for (i, (a, b)) in before.rgba.as_chunks::<4>().0.iter().zip(after.rgba.as_chunks::<4>().0).enumerate() {
+        let (x, y) = (i as u32 % before.width, i as u32 / before.width);
+        if !(68..172).contains(&x) || !(272..308).contains(&y) {
+            assert_eq!(a, b, "pixel {x},{y}");
+            ink += usize::from(a[0] < 120 && x >= 172 && y < 308);
+        }
+    }
+    assert!(ink > 20);
+}

@@ -4,8 +4,8 @@
 //! It tracks just enough graphics state to place every glyph, image and path in user space:
 //! the CTM stack, the text state (font, size, spacing, scaling, rise, leading) and the text
 //! matrices. In apply mode it rewrites the operators:
-//! - text: glyphs whose boxes overlap a region are cut out of `Tj`/`TJ`/`'`/`"`, replaced by a
-//!   `TJ` displacement of the same width so the remaining text stays exactly where it was;
+//! - text: glyphs whose boxes overlap a region are cut out of `Tj`/`TJ`/`'`/`"`, with one net
+//!   displacement where needed to keep the following text in place;
 //! - images: fully covered → the `Do` is removed; partly covered → the covered pixels are
 //!   cleared in a copy of the image (or the image is removed when its codec can't be re-encoded);
 //!   inline images under a region are removed;
@@ -56,6 +56,7 @@ struct Gs {
 pub(crate) struct Output {
     /// The rewritten streams (`None` = unchanged).
     pub streams: Vec<Option<Vec<u8>>>,
+    pub page_fonts: Option<HashSet<Vec<u8>>>,
     /// New XObjects the rewritten content refers to: (resource name, object).
     pub xobjects: Vec<(Vec<u8>, ObjRef)>,
     /// Resource names whose `Do` this scope dropped or pointed at a cleaned copy, so the caller
@@ -405,6 +406,7 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
     // Track marked content across stream boundaries.
     let properties = res_dict(doc, resources, b"Properties");
     let mut blocks = Vec::new();
+    let mut shows = HashMap::new();
     let mut finished: Vec<(Vec<Op>, bool)> = Vec::new();
     let paints =
         |r: &Report| r.glyphs + r.images_removed + r.images_cleared + r.forms_removed + r.forms_rewritten + r.paths_removed + r.paths_clipped;
@@ -703,6 +705,9 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
                     out.unsafe_content |= Rc::ptr_eq(&gs.font, &fallback);
                     let (new_items, removed) = show(scope, &gs, &mut tm, &items);
                     if removed == 0 {
+                        if o == b"TJ" && scope.mode == Mode::Apply {
+                            shows.insert((finished.len(), ops.len()), (gs.size * gs.scale, false));
+                        }
                         ops.push(op);
                         continue;
                     }
@@ -711,6 +716,9 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
                         ops.push(op);
                         continue;
                     }
+                    // A zero-size font with spacing can move the text matrix,
+                    // but has no usable TJ unit for that displacement.
+                    out.unsafe_content |= gs.size == 0.0 && gs.scale != 0.0 && (gs.char_spacing != 0.0 || gs.word_spacing != 0.0);
                     changed = true;
                     scope.report.glyphs += removed;
                     match o {
@@ -722,6 +730,7 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
                         b"'" => ops.push(Op::new("T*", vec![])),
                         _ => {}
                     }
+                    shows.insert((finished.len(), ops.len()), (gs.size * gs.scale, true));
                     ops.push(Op::new("TJ", vec![Object::Array(new_items)]));
                     continue;
                 }
@@ -767,10 +776,220 @@ pub(crate) fn process(doc: &mut Document, scope: &mut Scope<'_>, streams: &[Vec<
         finished.push((ops, changed));
     }
     out.unsafe_content |= !blocks.is_empty();
+    if !scope.rects.is_empty() && shows.values().any(|&(_, edited)| edited) {
+        if !compact_text(&mut finished, &shows) {
+            out.unsafe_content = true;
+        } else if scope.depth == 0 {
+            out.page_fonts = retain_fonts(&mut finished);
+        }
+    }
     for (ops, changed) in finished {
         out.streams.push(changed.then(|| serialize_ops(&ops)));
     }
     out
+}
+
+/// The font is graphics state, not text-object state: a selection can serve
+/// multiple BT/ET pairs and be restored by Q. Forms may inherit resources;
+/// graphics-state dictionaries with a font have already been rejected.
+fn retain_fonts(pieces: &mut [(Vec<Op>, bool)]) -> Option<HashSet<Vec<u8>>> {
+    let mut selected = None;
+    let mut stack = Vec::new();
+    let mut used = HashSet::new();
+    for (p, (ops, _)) in pieces.iter().enumerate() {
+        for (i, op) in ops.iter().enumerate() {
+            match op.op.as_slice() {
+                b"Do" => return None,
+                b"q" => stack.push(selected),
+                b"Q" => selected = stack.pop()?,
+                b"Tf" => selected = Some((p, i)),
+                b"Tj" | b"TJ" | b"'" | b"\"" => {
+                    used.insert(selected?);
+                }
+                _ => {}
+            }
+        }
+    }
+    if !stack.is_empty() {
+        return None;
+    }
+    let mut names = HashSet::new();
+    for (p, (ops, changed)) in pieces.iter_mut().enumerate() {
+        for (i, op) in ops.iter_mut().enumerate() {
+            if op.is("Tf") {
+                if used.contains(&(p, i)) {
+                    names.insert(op.name(0)?.to_vec());
+                } else {
+                    *changed = true;
+                    op.op.clear();
+                }
+            }
+        }
+        ops.retain(|op| !op.op.is_empty());
+    }
+    Some(names)
+}
+
+/// A TJ number is relative to the text size and horizontal scale in effect at
+/// that operator. Combine in text space, using one original slot for the sum.
+/// A line move uses the line matrix, not the advance of the preceding show.
+#[derive(Default)]
+struct Gap {
+    slots: Vec<(Slot, f64, f64)>,
+    edited: bool,
+}
+
+type Slot = (usize, usize, usize);
+type Adjustments = HashMap<Slot, Option<f64>>;
+
+impl Gap {
+    fn finish(&mut self, followed: bool, edits: &mut Adjustments) -> bool {
+        let mut valid = true;
+        if self.edited {
+            let mut slot = None;
+            let mut advance = 0.;
+            for &(at, value, unit) in &self.slots {
+                edits.insert(at, None);
+                advance += value * unit;
+                if unit != 0. && slot.is_none() {
+                    slot = Some((at, unit));
+                }
+            }
+            if followed && advance != 0. {
+                if let Some((at, unit)) = slot
+                    && (advance / unit).is_finite()
+                {
+                    edits.insert(at, Some(advance / unit));
+                } else {
+                    valid = false;
+                }
+            }
+        }
+        self.slots.clear();
+        self.edited = false;
+        valid
+    }
+}
+
+fn compact_text(pieces: &mut [(Vec<Op>, bool)], shows: &HashMap<(usize, usize), (f64, bool)>) -> bool {
+    let mut gap = Gap::default();
+    let mut edits = Adjustments::new();
+    let mut origin = None;
+    let mut moves = HashMap::new();
+    for (p, (ops, _)) in pieces.iter().enumerate() {
+        for (i, op) in ops.iter().enumerate() {
+            match op.op.as_slice() {
+                b"TJ" => {
+                    let Some(&(unit, edited)) = shows.get(&(p, i)) else { return false };
+                    let Some(a) = op.operands.first().and_then(Object::as_array) else { return false };
+                    for (j, item) in a.iter().enumerate() {
+                        if let Some(n) = item.as_f64() {
+                            gap.slots.push(((p, i, j), n, unit));
+                            gap.edited |= edited;
+                        } else if let Some(s) = item.as_string() {
+                            if !s.bytes.is_empty() {
+                                origin = None;
+                                if !gap.finish(true, &mut edits) {
+                                    return false;
+                                }
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                    gap.edited |= edited && a.is_empty();
+                }
+                b"Tj" if op.operands.last().and_then(Object::as_string).is_some_and(|s| !s.bytes.is_empty()) => {
+                    origin = None;
+                    if !gap.finish(true, &mut edits) {
+                        return false;
+                    }
+                }
+                b"Td" => {
+                    let Some([mut x, mut y]) = op.nums::<2>() else { return false };
+                    // Consecutive line origins with no surviving show in between
+                    // can be expressed as one translation of the line matrix.
+                    if gap.edited
+                        && let Some((at, dx, dy)) = origin
+                    {
+                        x += dx;
+                        y += dy;
+                        if !x.is_finite() || !y.is_finite() {
+                            return false;
+                        }
+                        moves.insert(at, None);
+                        moves.insert((p, i), Some([x, y]));
+                    }
+                    origin = Some(((p, i), x, y));
+                    gap.finish(false, &mut edits);
+                }
+                b"BT" | b"ET" | b"TD" | b"Tm" | b"T*" | b"'" | b"\"" => {
+                    origin = None;
+                    gap.finish(false, &mut edits);
+                }
+                _ => {}
+            }
+        }
+    }
+    gap.finish(false, &mut edits);
+    // Work backwards so that a relative line move keeps the origin it needs.
+    let (mut live, mut touched) = (false, false);
+    for (p, (ops, dirty)) in pieces.iter_mut().enumerate().rev() {
+        for (i, op) in ops.iter_mut().enumerate().rev() {
+            if let Some(replacement) = moves.get(&(p, i)) {
+                *dirty = true;
+                let Some([x, y]) = replacement else {
+                    op.op.clear();
+                    continue;
+                };
+                op.operands = vec![Object::Real(*x), Object::Real(*y)];
+            }
+            match op.op.as_slice() {
+                b"TJ" => {
+                    let Some(Object::Array(items)) = op.operands.first_mut() else { return false };
+                    let edited = shows[&(p, i)].1;
+                    touched |= edited;
+                    let mut j = 0;
+                    items.retain_mut(|v| {
+                        let change = edits.get(&(p, i, j));
+                        j += 1;
+                        if let Some(replacement) = change {
+                            *dirty = true;
+                            let Some(value) = replacement else { return false };
+                            *v = Object::Real(*value);
+                        }
+                        true
+                    });
+                    if items.is_empty() && (edited || *dirty) {
+                        op.op.clear();
+                    } else {
+                        live |= items.iter().any(|v| v.as_string().is_some_and(|s| !s.bytes.is_empty()));
+                    }
+                }
+                b"Tj" | b"'" | b"\"" => live = true,
+                b"BT" | b"ET" => (live, touched) = (false, false),
+                b"Td" | b"TD" | b"Tm" | b"T*" => {
+                    let absolute = op.is("Tm");
+                    if !live && touched {
+                        *dirty = true;
+                        // TD also sets leading, which persists beyond ET.
+                        if op.is("TD") {
+                            let Some(y) = op.num(1) else { return false };
+                            *op = Op::new("TL", vec![Object::Real(-y)]);
+                        } else {
+                            op.op.clear();
+                        }
+                    }
+                    if absolute {
+                        (live, touched) = (false, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ops.retain(|op| !op.op.is_empty());
+    }
+    true
 }
 
 /// Lay out a shown string (or `TJ` array) glyph by glyph, advancing `tm`. Returns the `TJ`
@@ -787,10 +1006,10 @@ fn show(scope: &Scope<'_>, gs: &Gs, tm: &mut Matrix, items: &[Object]) -> (Vec<O
         if let Some(last) = out.last_mut()
             && let Some(prev) = last.as_f64()
         {
-            *last = num(prev + v);
+            *last = Object::Real(prev + v);
             return;
         }
-        out.push(num(v));
+        out.push(Object::Real(v));
     };
     for item in items {
         match item {

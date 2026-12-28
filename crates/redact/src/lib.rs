@@ -459,6 +459,7 @@ fn apply_staged(doc: &mut Document, pages: Option<&[usize]>, paint: Option<Paint
     let mut checks = Vec::new();
     let mut retired = HashSet::new();
     let mut page_stream_ids = HashSet::new();
+    let mut page_fonts = HashMap::new();
     let mut rewritten = Vec::new();
     if let Some(meta) = doc.root().and_then(|r| doc.get(r).as_dict()?.reference(b"Metadata")) {
         retired.insert(meta);
@@ -623,6 +624,11 @@ fn apply_staged(doc: &mut Document, pages: Option<&[usize]>, paint: Option<Paint
                 !obj.as_dict().and_then(|d| d.get(b"Parent")).and_then(Object::as_ref).is_some_and(|p| removed.contains(&p))
             })
             .collect();
+        if kept.is_empty()
+            && let Some(names) = out.page_fonts
+        {
+            page_fonts.insert(pi, names);
+        }
         doc.update_dict(page.obj, |d| {
             d.remove(b"Thumb");
             d.remove(b"Metadata");
@@ -699,6 +705,29 @@ fn apply_staged(doc: &mut Document, pages: Option<&[usize]>, paint: Option<Paint
             None
         };
         let rects: Vec<_> = page_marks.iter().flat_map(|m| m.rects.iter().copied()).collect();
+        // Include fonts used by overlay text, but not unused stamp defaults.
+        // Localize both dictionaries to preserve shared programs and maps.
+        if let Some(mut names) = page_fonts.remove(&pi)
+            && let Some(mut res) = doc.get(page.obj).as_dict().and_then(|p| p.get(b"Resources")).and_then(|v| doc.resolve(v).as_dict().cloned())
+            && let Some(fonts) = res.get(b"Font").and_then(|v| doc.resolve(v).as_dict().cloned())
+        {
+            if let Some((_, data)) = &overlay {
+                for op in pdfcraft_content::parse(data).ops {
+                    if op.is("Tf")
+                        && let Some(name) = op.name(0)
+                    {
+                        names.insert(name.to_vec());
+                    }
+                }
+            }
+            let kept: Dict = fonts.iter().filter(|(n, _)| names.contains(*n)).map(|(n, v)| (n.clone(), v.clone())).collect();
+            if kept.is_empty() {
+                res.remove(b"Font");
+            } else {
+                res.set(b"Font".to_vec(), Object::Dict(kept));
+            }
+            doc.update_dict(page.obj, |d| d.set(b"Resources".to_vec(), Object::Dict(res)))?;
+        }
         checks.push((page.obj, rects, overlay));
     }
 

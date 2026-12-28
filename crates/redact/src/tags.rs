@@ -126,6 +126,8 @@ pub(crate) fn clean(
     // Indirect elements with the page they inherit.
     let mut todo: Vec<(Object, Option<ObjRef>)> = root.get(b"K").map(|k| vec![(k.clone(), None)]).unwrap_or_default();
     let mut seen = HashSet::new();
+    let mut order = Vec::new();
+    let mut emptied = HashSet::new();
     let mut hits: Vec<(ObjRef, Dict, Option<ObjRef>, bool)> = Vec::new();
     while let Some((k, pg)) = todo.pop() {
         match k {
@@ -143,6 +145,7 @@ pub(crate) fn clean(
                 if !d.contains(b"S") {
                     continue;
                 }
+                order.push(r);
                 let pg = d.get(b"Pg").and_then(Object::as_ref).or(pg);
                 let kids: Vec<Object> = match d.get(b"K").map(|k| doc.resolve(k)) {
                     Some(o) => match &*o {
@@ -193,6 +196,9 @@ pub(crate) fn clean(
             }
             keep.push(kid);
         }
+        if keep.is_empty() && sensitive && stream.is_none() && removed.is_empty() && !d.contains(b"ID") {
+            emptied.insert(r);
+        }
         doc.update_dict(r, |e| {
             if sensitive {
                 for key in [&b"Alt"[..], b"ActualText", b"E", b"T"] {
@@ -209,5 +215,71 @@ pub(crate) fn clean(
         })?;
         n += usize::from(sensitive && doc.get(r).as_dict() != Some(&d));
     }
+    prune_branches(doc, page, &root, order, emptied)?;
     Ok(n)
+}
+
+/// Detach newly empty branches bottom-up. Keep MCID indices stable by
+/// replacing entries in the page's parent array with null, never shifting
+/// them. Leave ID-indexed trees and multi-level number trees in place.
+fn prune_branches(
+    doc: &mut Document,
+    page: ObjRef,
+    root: &Dict,
+    order: Vec<ObjRef>,
+    mut empty: HashSet<ObjRef>,
+) -> Result<(), pdfcraft_cos::CosError> {
+    if empty.is_empty() || root.contains(b"IDTree") {
+        return Ok(());
+    }
+    let Some(tree) = doc.root().and_then(|r| doc.get(r).as_dict()?.reference(b"StructTreeRoot")) else { return Ok(()) };
+    let mapping = if root.contains(b"ParentTree") {
+        let Some(parent) = root.reference(b"ParentTree") else { return Ok(()) };
+        let Some(key) = doc.get(page).as_dict().and_then(|p| p.int(b"StructParents")) else { return Ok(()) };
+        let owner = doc.get(parent);
+        let Some(d) = owner.as_dict().filter(|d| !d.contains(b"Kids")) else { return Ok(()) };
+        let Some(nums) = d.get(b"Nums").and_then(Object::as_array) else { return Ok(()) };
+        let Some(i) = nums.as_chunks::<2>().0.iter().position(|pair| pair[0].as_int() == Some(key)) else { return Ok(()) };
+        let index = i * 2 + 1;
+        let Some(entries) = doc.resolve(&nums[index]).as_array().cloned() else { return Ok(()) };
+        Some((parent, nums.clone(), index, entries))
+    } else {
+        None
+    };
+    for r in order.into_iter().rev().chain([tree]) {
+        let obj = doc.get(r);
+        let Some(d) = obj.as_dict() else { continue };
+        let Some(k) = d.get(b"K") else { continue };
+        let detach = |v: &Object| {
+            v.as_ref().is_some_and(|child| empty.contains(&child) && doc.get(child).as_dict().is_some_and(|c| c.reference(b"P") == Some(r)))
+        };
+        let remaining = match &*doc.resolve(k) {
+            Object::Array(a) if a.iter().any(detach) => {
+                let kept: Vec<_> = a.iter().filter(|v| !detach(v)).cloned().collect();
+                (!kept.is_empty()).then_some(Object::Array(kept))
+            }
+            _ if detach(k) => None,
+            _ => continue,
+        };
+        if remaining.is_none() && r != tree && !d.contains(b"ID") {
+            empty.insert(r);
+        }
+        doc.update_dict(r, |d| {
+            if let Some(k) = remaining {
+                d.set(b"K".to_vec(), k);
+            } else {
+                d.remove(b"K");
+            }
+        })?;
+    }
+    if let Some((parent, mut nums, index, mut entries)) = mapping {
+        for item in &mut entries {
+            if item.as_ref().is_some_and(|r| empty.contains(&r)) {
+                *item = Object::Null;
+            }
+        }
+        nums[index] = Object::Array(entries);
+        doc.update_dict(parent, |d| d.set(b"Nums".to_vec(), Object::Array(nums)))?;
+    }
+    Ok(())
 }
