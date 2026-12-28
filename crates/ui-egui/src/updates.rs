@@ -16,7 +16,7 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use egui::{Align, Color32, Layout};
+use egui::Color32;
 pub use pdfcraft_update::apply::LastResult;
 pub use pdfcraft_update::service::Status;
 
@@ -426,14 +426,6 @@ pub(crate) fn dialog(app: &mut PdfCraftApp, ctx: &egui::Context) {
     }
 }
 
-/// A row of buttons at the right edge, one button tall. `ui.with_layout(right_to_left(Center))` centres its buttons in all
-/// the height that is left, and in a dialog that is the whole window: the dialog grew taller on every frame until it ran
-/// off the top and bottom of the app.
-fn buttons_right(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), add_contents);
-}
-
 #[derive(PartialEq, Eq)]
 enum Action {
     None,
@@ -462,7 +454,7 @@ fn body(app: &PdfCraftApp, ui: &mut egui::Ui, t: &theme::Tokens, current: &str) 
             ui.label(tl!("Downloading and checking the update…"));
             ui.add(egui::ProgressBar::new(fraction).text(format!("{:.1} / {:.1} MB", got as f64 / 1e6, total as f64 / 1e6)));
             ui.add_space(8.0);
-            buttons_right(ui, |ui| {
+            widgets::dialog_buttons_right(ui, |ui| {
                 if widgets::pill_button(ui, tl!("Cancel"), false).clicked() {
                     action = Action::CancelDownload;
                 }
@@ -495,7 +487,9 @@ fn body(app: &PdfCraftApp, ui: &mut egui::Ui, t: &theme::Tokens, current: &str) 
             ui.label(egui::RichText::new(crate::i18n::fmt(tl!("You have version {c}."), &[("c", current)])).color(t.text_muted));
             if !offer.notes.is_empty() {
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                // Reserve the action row and status text even on a high-DPI display.
+                let notes_height = (ui.ctx().content_rect().height() - 305.0).clamp(36.0, 140.0);
+                egui::ScrollArea::vertical().min_scrolled_height(0.0).max_height(notes_height).show(ui, |ui| {
                     ui.label(&offer.notes);
                 });
             }
@@ -503,7 +497,7 @@ fn body(app: &PdfCraftApp, ui: &mut egui::Ui, t: &theme::Tokens, current: &str) 
             if !s.managed {
                 ui.label(egui::RichText::new(s.managed_note.clone().unwrap_or_default()).color(t.text_muted));
                 ui.add_space(8.0);
-                buttons_right(ui, |ui| {
+                widgets::dialog_buttons_right(ui, |ui| {
                     if widgets::pill_button(ui, tl!("Releases page"), true).clicked() {
                         action = Action::Releases;
                     }
@@ -519,7 +513,7 @@ fn body(app: &PdfCraftApp, ui: &mut egui::Ui, t: &theme::Tokens, current: &str) 
                     .color(t.text_muted),
                 );
                 ui.add_space(8.0);
-                buttons_right(ui, |ui| {
+                widgets::dialog_buttons_right(ui, |ui| {
                     if widgets::pill_button(ui, tl!("Close BDF and update"), true).clicked() {
                         action = Action::Install;
                     }
@@ -528,7 +522,7 @@ fn body(app: &PdfCraftApp, ui: &mut egui::Ui, t: &theme::Tokens, current: &str) 
                     }
                 });
             } else {
-                buttons_right(ui, |ui| {
+                widgets::dialog_buttons_right(ui, |ui| {
                     if widgets::pill_button(ui, tl!("Download update"), true).clicked() {
                         action = Action::Download;
                     }
@@ -562,7 +556,7 @@ fn body(app: &PdfCraftApp, ui: &mut egui::Ui, t: &theme::Tokens, current: &str) 
                 _ => {}
             }
             ui.add_space(8.0);
-            buttons_right(ui, |ui| {
+            widgets::dialog_buttons_right(ui, |ui| {
                 if widgets::pill_button(ui, tl!("Close"), true).clicked() {
                     action = Action::Close;
                 }

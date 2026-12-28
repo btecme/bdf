@@ -33,12 +33,24 @@ pub fn show_modal<R>(ctx: &egui::Context, id: &str, content: impl FnOnce(&mut eg
     let stored = egui::Id::new(id);
     modal(ctx, id).show(ctx, |ui| {
         begin_dialog(ui);
-        let inner = content(ui);
+        // Bound the card independently of its previous frame's measured size. Large
+        // forms can scroll in either direction instead of pushing actions off-screen.
+        let room = (ctx.content_rect().size() - vec2(2.0 * f32::from(DIALOG_PAD_X) + 18.0, 2.0 * f32::from(DIALOG_PAD_Y) + 18.0)).max(vec2(1.0, 1.0));
+        ui.set_max_size(room);
+        let inner =
+            egui::ScrollArea::both().id_salt((id, "viewport")).max_width(room.x).max_height(room.y).auto_shrink([true, true]).show(ui, content).inner;
         // The frame's stroke sits outside this content rect; the stored card is the fill.
         let card = ui.min_rect().expand2(egui::vec2(f32::from(DIALOG_PAD_X), f32::from(DIALOG_PAD_Y)));
         ui.ctx().data_mut(|d| d.insert_temp(stored.with("card"), card));
         inner
     })
+}
+
+/// A content-sized, right-aligned dialog row. Centering in an unbounded
+/// available height makes an auto-sized modal grow again on every frame.
+pub(crate) fn dialog_buttons_right<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), content)
 }
 
 /// Outlined controls at a shared 30-point height, with a focus stroke and 4-point corners.
