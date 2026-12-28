@@ -18,13 +18,17 @@ param(
     [Parameter(Mandatory)][string]$KeyFile,
     [int]$Rounds = 12,
     [int]$Files = 300,
-    [string]$FeedVersion = '0.8.1'
+    [string]$FeedVersion
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $BdfDir = (Resolve-Path $BdfDir).Path
 $KeyFile = (Resolve-Path $KeyFile).Path
+$installed = [version]((Get-Content -LiteralPath (Join-Path $BdfDir 'bdf-package.json') -Raw | ConvertFrom-Json).version)
+if (-not $FeedVersion) { $FeedVersion = '{0}.{1}.{2}' -f $installed.Major, $installed.Minor, ($installed.Build + 1) }
+if ([version]$FeedVersion -le $installed) { throw "The interruption test needs a feed newer than $installed, got $FeedVersion" }
+Write-Output "Testing the updater from $installed to $FeedVersion"
 $Work = Join-Path ([IO.Path]::GetTempPath()) ("bdf-updater-interrupt-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $Work | Out-Null
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
