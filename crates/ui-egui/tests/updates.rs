@@ -161,6 +161,8 @@ fn update_downloads_then_closing_installs_and_hands_over_the_open_documents() {
     }
     assert_eq!(fake.downloads.load(Ordering::Relaxed), 1);
     assert!(fake.installs.lock().unwrap().is_empty(), "downloading installs nothing");
+    // Let the newly displayed install controls participate in hit testing before clicking.
+    h.run_steps(2);
     h.get_by_label("Close BDF and update").click();
     h.run_steps(4);
     assert_eq!(fake.installs.lock().unwrap().len(), 1, "with nothing unsaved, BDF closes and starts the updater");
@@ -548,4 +550,144 @@ fn the_dialog_says_what_actually_happened_not_up_to_date_for_everything() {
     assert_eq!(say("no_feed", None, true, true), ["no update feed configured"]);
     assert_eq!(say("not_configured", None, false, false), ["cannot verify updates"]);
     assert_eq!(say("failed", Some("couldn't reach the update server"), true, false), ["Couldn't update"]);
+}
+
+/// The update window is as tall as its contents and no taller, in every state, frame after frame: it opened
+/// and then ran off the top and bottom of the app.
+#[test]
+fn the_update_window_stays_as_tall_as_its_contents() {
+    for (name, s) in [
+        ("an offer to download", status(true, true, true, false)),
+        ("an offer ready to install", status(true, true, true, true)),
+        ("an offer in a copy that cannot update itself", status(true, false, true, false)),
+        ("up to date", status(false, true, true, false)),
+    ] {
+        let fake = Fake::new(s);
+        let mut h = harness(Some(fake.clone()));
+        open_dialog(&mut h, &fake);
+        let mut heights = Vec::new();
+        for _ in 0..40 {
+            h.run_steps(1);
+            heights.push(h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("updates").with("card"))).map(|r| r.height()));
+        }
+        let last = heights.last().copied().flatten().unwrap_or_else(|| panic!("{name}: the dialog is not showing"));
+        assert!(last < 360.0, "{name}: the window is {last} points tall for a few lines of text ({heights:?})");
+        assert!(heights.iter().skip(5).all(|x| x.is_some_and(|x| (x - last).abs() < 1.0)), "{name}: the window kept changing height {heights:?}");
+    }
+}
+
+// A fixed physical display has fewer logical points at higher OS scaling.
+// Set both values: pixels_per_point alone does not shrink kittest's screen rect.
+fn scaled_harness(fake: Arc<Fake>, scale: f32) -> Harness<'static, PdfCraftApp> {
+    let mut h = Harness::builder().with_size(egui::vec2(1024.0, 700.0) / scale).with_pixels_per_point(scale).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.auto_update_check = false;
+        app.update_host = Some(fake.clone() as Arc<dyn UpdateHost>);
+        app
+    });
+    h.run_steps(6);
+    h
+}
+
+fn dialog_card(h: &Harness<'_, PdfCraftApp>, id: &str) -> egui::Rect {
+    h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(id).with("card"))).unwrap()
+}
+
+fn assert_stable_card(h: &mut Harness<'_, PdfCraftApp>, id: &str) {
+    h.run_steps(8);
+    let first = dialog_card(h, id);
+    let screen = h.ctx.content_rect();
+    for _ in 0..40 {
+        h.run_steps(1);
+        let card = dialog_card(h, id);
+        assert!(screen.expand(1.0).contains_rect(card), "{id}: card {card:?} outside screen {screen:?}");
+        assert!(
+            (card.width() - first.width()).abs() < 1.0 && (card.height() - first.height()).abs() < 1.0,
+            "{id}: card grew from {first:?} to {card:?}"
+        );
+    }
+}
+
+fn scroll_dialog_to_bottom(h: &mut Harness<'_, PdfCraftApp>, id: &str) {
+    let card = dialog_card(h, id);
+    // Inside the outer viewport; reveal bottom-right actions on wide forms too.
+    h.event(egui::Event::PointerMoved(card.center_bottom() - egui::vec2(0.0, 22.0)));
+    for _ in 0..4 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            delta: egui::vec2(-10000.0, -10000.0),
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(4);
+    }
+}
+
+#[test]
+fn update_cards_fit_a_1024_by_700_display_at_100_150_and_200_percent() {
+    for scale in [1.0, 1.5, 2.0] {
+        for (offer, managed, trusted, ready) in
+            [(true, true, true, false), (true, true, true, true), (true, false, true, false), (false, true, true, false), (false, true, false, false)]
+        {
+            for long_notes in [false, true] {
+                let mut s = status(offer, managed, trusted, ready);
+                if long_notes && let Some(o) = s.update_available.as_mut() {
+                    o.notes = "Release notes with changes and improvements. ".repeat(120);
+                }
+                let fake = Fake::new(s);
+                let mut h = scaled_harness(fake.clone(), scale);
+                open_dialog(&mut h, &fake);
+                assert_stable_card(&mut h, "updates");
+                if offer {
+                    let action = if !managed {
+                        "Releases page"
+                    } else if ready {
+                        "Close BDF and update"
+                    } else {
+                        "Download update"
+                    };
+                    let bounds = h.get_by_label(action).rect();
+                    assert!(dialog_card(&h, "updates").contains_rect(bounds), "{action}: {bounds:?} at {scale}");
+                }
+                let label = if offer { "Later" } else { "Close" };
+                let button = h.get_by_label(label).rect();
+                assert!(h.ctx.content_rect().contains_rect(button), "scale {scale}: {label} {button:?}");
+                h.get_by_label(label).click();
+                h.run_steps(3);
+                assert!(h.query_by_label("Check for updates").is_none(), "scale {scale}: dialog did not close");
+                assert_eq!(fake.downloads.load(Ordering::Relaxed), 0);
+                assert!(fake.installs.lock().unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn other_dialog_cards_stay_bounded_and_close_at_display_scaling() {
+    use pdfcraft_ui_egui::{Dialog, PropsTab};
+    for scale in [1.0, 1.5, 2.0] {
+        for dialog in [
+            Dialog::About,
+            Dialog::Shortcuts,
+            Dialog::Preferences,
+            Dialog::Properties(PropsTab::Description),
+            Dialog::Properties(PropsTab::InitialView),
+            Dialog::Properties(PropsTab::Security),
+            Dialog::Properties(PropsTab::Fonts),
+            Dialog::Properties(PropsTab::Advanced),
+        ] {
+            let mut h = scaled_harness(Fake::new(status(false, true, true, false)), scale);
+            h.state_mut().open_bytes("dialog.pdf", None, pdf()).unwrap();
+            h.state_mut().dialog = Some(dialog);
+            assert_stable_card(&mut h, "dialog");
+            scroll_dialog_to_bottom(&mut h, "dialog");
+            let label = if dialog == Dialog::Preferences { "OK" } else { "Close" };
+            let button = h.get_by_label(label).rect();
+            assert!(h.ctx.content_rect().contains_rect(button), "{dialog:?} at {scale}: {label} {button:?}");
+            h.get_by_label(label).click();
+            h.run_steps(3);
+            assert!(h.state().dialog.is_none(), "{dialog:?} at {scale}: dialog did not close");
+        }
+    }
 }

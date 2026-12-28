@@ -61,7 +61,7 @@ pub use pdfcraft_forms::{
 };
 
 pub use pdfcraft_a11y as a11y;
-pub use pdfcraft_edit::{BlockStyle, PageImage, RangeStyle, TextBlock, TextLine, first_undrawable};
+pub use pdfcraft_edit::{BlockStyle, PageImage, RangeStyle, TextBlock, TextLine, first_undrawable, normalize_rotation};
 pub use pdfcraft_measure as measure;
 pub use pdfcraft_xfa::Report as XfaLayout;
 
@@ -705,6 +705,16 @@ impl Document {
     /// Page changes (insert, delete, rotate, move, extract) are allowed.
     pub fn allows_assembly(&self) -> bool {
         self.editable() && self.permissions().is_none_or(|p| p.assemble())
+    }
+
+    /// Check before choosing a redaction tool or creating marks. Unlocking permissions does
+    /// not remove encryption; use the same conservative limit as redaction verification.
+    pub fn check_redaction(&self) -> Result<(), EditError> {
+        if self.is_signed() {
+            return Err(EditError::Redact(pdfcraft_redact::RedactError::Signed));
+        }
+        let editor = self.editor.as_ref().ok_or_else(|| EditError::ReadOnly(self.read_only_reason.clone().unwrap_or_default()))?;
+        check_redaction_security(&editor.cos)
     }
 
     /// Redaction marks waiting to be applied.
@@ -1983,6 +1993,23 @@ fn unrestricted(p: &pdfcraft_cos::Permissions) -> bool {
     p.owner || p.bits & ALL == ALL
 }
 
+fn check_redaction_security(doc: &pdfcraft_cos::Document) -> Result<(), EditError> {
+    if doc.permissions().is_some_and(|p| !p.modify()) {
+        return Err(EditError::RedactionRestricted);
+    }
+    if doc.security().is_some() || doc.output_handler().is_some() { Err(EditError::RedactionProtected) } else { Ok(()) }
+}
+
+/// Preflight the whole batch, not just each operation as it runs. In particular, removing
+/// security and adding marks in one batch must not bypass the save-and-reopen requirement.
+fn creates_or_applies_redactions(edit: &Edit) -> bool {
+    match edit {
+        Edit::AddAnnotation(NewAnnotation { shape: Shape::Redact { .. }, .. }) | Edit::ApplyRedactions { .. } => true,
+        Edit::Batch { edits, .. } => edits.iter().any(creates_or_applies_redactions),
+        _ => false,
+    }
+}
+
 /// Whether the opening password allows an edit (§7.6.4.2, Table 22).
 fn check_permission(edit: &Edit, p: &pdfcraft_cos::Permissions) -> Result<(), EditError> {
     match edit {
@@ -2187,6 +2214,9 @@ impl EditCtx {
 
 /// Perform an edit on a working copy (the caller discards it on error).
 fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> Result<(), EditError> {
+    if creates_or_applies_redactions(edit) {
+        check_redaction_security(doc)?;
+    }
     match edit {
         Edit::RotatePages { pages, degrees } => pdfcraft_organize::rotate_pages(doc, pages, *degrees)?,
         Edit::DeletePages { pages } => pdfcraft_organize::delete_pages(doc, pages)?,
@@ -2490,6 +2520,22 @@ fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> 
             }
         }
         Edit::ImportData { bytes, .. } => {
+            // Imports may carry redaction marks as well as ordinary comments or form data.
+            // Inspect only the staged copy; a refusal commits none of the imported changes.
+            let redaction_objects = |doc: &pdfcraft_cos::Document| -> Result<usize, EditError> {
+                let mut count = 0;
+                for (_, object) in doc.scan_objects_checked() {
+                    let object = object.map_err(|e| EditError::Write(e.to_string()))?;
+                    if object.as_dict().and_then(|d| d.get(b"Subtype")).is_some_and(|s| doc.resolve(s).as_name() == Some(b"Redact".as_slice())) {
+                        count += 1;
+                    }
+                }
+                Ok(count)
+            };
+            let protected_marks = match check_redaction_security(doc) {
+                Err(e) => Some((e, redaction_objects(doc)?)),
+                Ok(()) => None,
+            };
             // An XFA form takes XFA data files (XDP, datasets, or a data document) as its data;
             // XFDF, FDF, Acrobat's XML and tables go the usual way.
             let text = (pdfcraft_xfa::read_packets(doc).ok().flatten().is_some()).then(|| decode_data_file(bytes)).flatten();
@@ -2507,6 +2553,11 @@ fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> 
                 _ => {
                     pdfcraft_xfdf::import(doc, bytes)?;
                 }
+            }
+            if let Some((error, before)) = protected_marks
+                && redaction_objects(doc)? > before
+            {
+                return Err(error);
             }
         }
         Edit::RemoveHidden { which } => {
@@ -2722,6 +2773,14 @@ pub enum EditError {
     Measure(#[from] measure::MeasureError),
     #[error("{0}")]
     Protection(String),
+    #[error(
+        "The author restricted editing. Ask for an unencrypted copy, or use Document Properties > Security > Remove security with the permissions password, then save and reopen a copy. Nothing changed."
+    )]
+    RedactionRestricted,
+    #[error(
+        "BDF needs an unencrypted copy to verify redactions. If authorized, use Document Properties > Security > Remove security, then save and reopen a copy. Nothing changed."
+    )]
+    RedactionProtected,
     #[error("the password is incorrect")]
     WrongPassword,
     #[error("{0}")]
@@ -3411,6 +3470,9 @@ impl Session {
         cx.today = today;
         let reason = doc.read_only_reason.clone().unwrap_or_default();
         let signed = doc.is_signed();
+        if creates_or_applies_redactions(&edit) {
+            doc.check_redaction()?;
+        }
         let editor = doc.editor.as_mut().ok_or(EditError::ReadOnly(reason))?;
         if let Some(p) = editor.cos.permissions() {
             check_permission(&edit, &p)?;

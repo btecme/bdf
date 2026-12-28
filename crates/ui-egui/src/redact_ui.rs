@@ -189,8 +189,24 @@ pub(crate) fn paint(ui: &egui::Ui, painter: &egui::Painter, page: usize, view: &
 }
 
 impl PdfCraftApp {
+    /// Shared by command, search and page-marking routes, including direct control calls.
+    pub(crate) fn check_redaction(&mut self) -> bool {
+        let Some((_, id)) = self.active_ids() else { return true };
+        let Some(doc) = self.session.get(id) else { return false };
+        match doc.check_redaction() {
+            Ok(()) => true,
+            Err(e) => {
+                self.notify_error(e);
+                false
+            }
+        }
+    }
+
     /// Mark every match of the search draft on every page; returns how many were marked.
     pub fn redact_search(&mut self) -> usize {
+        if !self.check_redaction() {
+            return 0;
+        }
         let Some((_, id)) = self.active_ids() else { return 0 };
         let Some(doc) = self.session.get(id) else { return 0 };
         let d = self.redact_search.clone();
@@ -221,14 +237,17 @@ impl PdfCraftApp {
             }
         }
         let n = edits.len();
-        if n > 0 {
-            self.apply_edit(Edit::Batch { label: "Mark for redaction".into(), edits });
+        if n > 0 && !self.apply_edit(Edit::Batch { label: "Mark for redaction".into(), edits }) {
+            return 0;
         }
         n
     }
 
     /// Mark the pages of the Redact pages draft.
     pub fn redact_pages(&mut self) {
+        if !self.check_redaction() {
+            return;
+        }
         let Some((i, id)) = self.active_ids() else { return };
         let Some(doc) = self.session.get(id) else { return };
         let n = doc.info.pages.len();
@@ -455,7 +474,7 @@ pub(crate) fn apply_body(ui: &mut egui::Ui, marks: usize, t: &Tokens) -> (bool, 
 
 fn buttons(ui: &mut egui::Ui, ok: &str, primary: bool) -> (bool, bool) {
     let (mut a, mut c) = (false, false);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    crate::widgets::dialog_buttons_right(ui, |ui| {
         // `ok` stays English internally; only the display is translated.
         if widgets::pill_button(ui, tl!(ok), primary).clicked() {
             a = true;
@@ -495,7 +514,7 @@ pub(crate) fn hidden_body(ui: &mut egui::Ui, d: &mut HiddenDraft, t: &Tokens) ->
         ui.add_enabled_ui(*n > 0, |ui| {
             ui.horizontal(|ui| {
                 ui.add(widgets::checkbox(on, tl!(h.label())));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                crate::widgets::dialog_buttons_right(ui, |ui| {
                     ui.label(egui::RichText::new(if *n == 0 { tl!("None found").to_string() } else { n.to_string() }).color(t.text_muted));
                 });
             });
@@ -508,7 +527,7 @@ pub(crate) fn hidden_body(ui: &mut egui::Ui, d: &mut HiddenDraft, t: &Tokens) ->
     ui.add_space(12.0);
     let any = d.found.iter().any(|f| f.2 && f.1 > 0);
     let (mut a, mut c) = (false, false);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    crate::widgets::dialog_buttons_right(ui, |ui| {
         if ui.add_enabled_ui(any && total > 0, |ui| widgets::pill_button(ui, tl!("Remove"), true)).inner.clicked() {
             a = true;
         }

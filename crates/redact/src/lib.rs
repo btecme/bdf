@@ -25,6 +25,7 @@ mod image;
 mod interp;
 pub mod patterns;
 pub mod sanitize;
+mod shared;
 mod tags;
 #[cfg(test)]
 mod tests;
@@ -457,6 +458,8 @@ fn apply_staged(doc: &mut Document, pages: Option<&[usize]>, paint: Option<Paint
     }
     let mut checks = Vec::new();
     let mut retired = HashSet::new();
+    let mut page_stream_ids = HashSet::new();
+    let mut page_fonts = HashMap::new();
     let mut rewritten = Vec::new();
     if let Some(meta) = doc.root().and_then(|r| doc.get(r).as_dict()?.reference(b"Metadata")) {
         retired.insert(meta);
@@ -537,7 +540,7 @@ fn apply_staged(doc: &mut Document, pages: Option<&[usize]>, paint: Option<Paint
             dict.remove(b"PCAdded");
             dict.remove(b"Metadata");
             // A new object: the original may be shared with other pages.
-            retired.extend(list[i].as_ref());
+            page_stream_ids.extend(list[i].as_ref());
             let fresh = doc.add(Object::Stream(Stream::flate(dict, &bytes)));
             rewritten.push(fresh);
             new_list[i] = Object::Ref(fresh);
@@ -556,10 +559,10 @@ fn apply_staged(doc: &mut Document, pages: Option<&[usize]>, paint: Option<Paint
                         _ => Vec::new(),
                     })
                     .collect();
-                interp::prune(&mut xo, &out.replaced, &page_content);
                 for (n, r) in &out.xobjects {
                     xo.set(n.clone(), Object::Ref(*r));
                 }
+                interp::prune(doc, &mut xo, &out.replaced, &page_content);
                 res.set(b"XObject".to_vec(), Object::Dict(xo));
             }
             doc.update_dict(page.obj, |d| {
@@ -570,11 +573,11 @@ fn apply_staged(doc: &mut Document, pages: Option<&[usize]>, paint: Option<Paint
             let after = doc.get(page.obj).as_dict().cloned().unwrap_or_default();
             let (_, new_data) = page_streams(doc, &after, pi)?;
             let (changed_ids, empty_ids) = tags::touched(doc, &resources, &data.join(&b'\n'), &new_data.join(&b'\n'));
-            report.tags += tags::clean(doc, page.obj, None, &changed_ids, &empty_ids)?;
+            report.tags += tags::clean(doc, page.obj, None, &changed_ids, &empty_ids, &[])?;
         }
 
         for (old, new, changed, empty) in out.tag_changes {
-            report.tags += tags::clean(doc, page.obj, Some((old, new)), &changed, &empty)?;
+            report.tags += tags::clean(doc, page.obj, Some((old, new)), &changed, &empty, &[])?;
         }
 
         // 2. Annotations: the marks, and whatever lies under them (with their pop-ups).
@@ -605,6 +608,9 @@ fn apply_staged(doc: &mut Document, pages: Option<&[usize]>, paint: Option<Paint
                 }
             }
         }
+        if !removed.is_empty() {
+            report.tags += tags::clean(doc, page.obj, None, &HashSet::new(), &HashSet::new(), &removed)?;
+        }
         retired.extend(removed.iter().copied());
         let kept: Vec<Object> = annots
             .into_iter()
@@ -618,6 +624,11 @@ fn apply_staged(doc: &mut Document, pages: Option<&[usize]>, paint: Option<Paint
                 !obj.as_dict().and_then(|d| d.get(b"Parent")).and_then(Object::as_ref).is_some_and(|p| removed.contains(&p))
             })
             .collect();
+        if kept.is_empty()
+            && let Some(names) = out.page_fonts
+        {
+            page_fonts.insert(pi, names);
+        }
         doc.update_dict(page.obj, |d| {
             d.remove(b"Thumb");
             d.remove(b"Metadata");
@@ -645,9 +656,11 @@ fn apply_staged(doc: &mut Document, pages: Option<&[usize]>, paint: Option<Paint
     // already-laid-out AcroForm that neither the saved file nor a relayout can restore from.
     if let Some(root) = doc.root() {
         // Refresh catalog metadata separately from document information.
-        doc.update_dict(root, |d| {
-            d.remove(b"Metadata");
-        })?;
+        if doc.get(root).as_dict().is_some_and(|d| d.contains(b"Metadata")) {
+            doc.update_dict(root, |d| {
+                d.remove(b"Metadata");
+            })?;
+        }
         let strip_xfa = |d: &mut Dict| {
             d.remove(b"XFA");
             d.remove(b"PCXfaLayout");
@@ -692,64 +705,35 @@ fn apply_staged(doc: &mut Document, pages: Option<&[usize]>, paint: Option<Paint
             None
         };
         let rects: Vec<_> = page_marks.iter().flat_map(|m| m.rects.iter().copied()).collect();
-        checks.push((page.obj, rects, overlay));
-    }
-
-    interp::unlink_doomed(doc, &doomed_xobjects)?;
-    retired.extend(doomed_xobjects);
-    for old in retired.clone() {
-        if let Some(d) = doc.get(old).as_dict() {
-            retired.extend(d.reference(b"Metadata"));
-            retired.extend(d.reference(b"SMask"));
-            retired.extend(d.reference(b"Mask"));
-            if let Some(a) = d.get(b"Alternates") {
-                let list = doc.resolve(a);
-                let Some(values) = list.as_array() else {
-                    return Err(RedactError::Residue(1));
-                };
-                for v in values {
-                    let alt = doc.resolve(v);
-                    retired.insert(alt.as_dict().and_then(|d| d.reference(b"Image")).ok_or(RedactError::Residue(1))?);
-                }
-            }
-        }
-    }
-    // Preserve resources used by other pages.
-    for (pi, p) in pdfcraft_model::pages(doc).iter().enumerate() {
-        if by_page.contains(&pi) {
-            continue;
-        }
-        let xo = p.dict.get(b"Resources").and_then(|v| doc.resolve(v).as_dict()?.get(b"XObject").cloned());
-        let xo = xo.as_ref().map(|v| doc.resolve(v));
-        let candidates = xo.as_deref().and_then(Object::as_dict);
-        let refs = p.dict.get(b"Contents").map(|v| doc.resolve(v));
-        if let Some(r) = p.dict.reference(b"Contents") {
-            retired.remove(&r);
-        }
-        if let Some(a) = refs.as_deref().and_then(Object::as_array) {
-            for r in a.iter().filter_map(Object::as_ref) {
-                retired.remove(&r);
-            }
-        }
-        if let Some(xo) = candidates {
-            for (name, v) in xo.iter() {
-                if let Some(r) = v.as_ref()
-                    && retired.contains(&r)
-                {
-                    let (_, data) = page_streams(doc, &p.dict, pi)?;
-                    if interp::content_draws(doc, &data, xo, name, 0, &mut HashSet::new()) == Some(true) {
-                        if let Object::Stream(s) = &*doc.get(r)
-                            && s.dict.get(b"Subtype").is_some_and(|v| doc.resolve(v).as_name() == Some(b"Image"))
-                        {
-                            let clean = image::shared(doc, s).ok_or(RedactError::UnsafeImage(pi + 1))?;
-                            doc.set(r, Object::Stream(clean));
-                        }
-                        retired.remove(&r);
+        // Include fonts used by overlay text, but not unused stamp defaults.
+        // Localize both dictionaries to preserve shared programs and maps.
+        if let Some(mut names) = page_fonts.remove(&pi)
+            && let Some(mut res) = doc.get(page.obj).as_dict().and_then(|p| p.get(b"Resources")).and_then(|v| doc.resolve(v).as_dict().cloned())
+            && let Some(fonts) = res.get(b"Font").and_then(|v| doc.resolve(v).as_dict().cloned())
+        {
+            if let Some((_, data)) = &overlay {
+                for op in pdfcraft_content::parse(data).ops {
+                    if op.is("Tf")
+                        && let Some(name) = op.name(0)
+                    {
+                        names.insert(name.to_vec());
                     }
                 }
             }
+            let kept: Dict = fonts.iter().filter(|(n, _)| names.contains(*n)).map(|(n, v)| (n.clone(), v.clone())).collect();
+            if kept.is_empty() {
+                res.remove(b"Font");
+            } else {
+                res.set(b"Font".to_vec(), Object::Dict(kept));
+            }
+            doc.update_dict(page.obj, |d| d.set(b"Resources".to_vec(), Object::Dict(res)))?;
         }
+        checks.push((page.obj, rects, overlay));
     }
+
+    let drawings: HashSet<_> = doomed_xobjects.into_iter().collect();
+    retired.extend(&drawings);
+    shared::isolate(doc, &by_page, &drawings, &page_stream_ids, &mut retired, &mut rewritten)?;
     // Verify rewritten blocks on every save.
     let sealed: Vec<_> = rewritten
         .into_iter()
@@ -761,7 +745,7 @@ fn apply_staged(doc: &mut Document, pages: Option<&[usize]>, paint: Option<Paint
     doc.check_full_save(move |saved, map| {
         let id = |r: &ObjRef| map.get(r).map(|n| ObjRef::new(*n, 0));
         if retired.iter().any(|r| map.contains_key(r)) {
-            return Err("BDF could not verify the document structure. Export a fresh PDF and try again. Nothing was saved.".into());
+            return Err("Another part of this PDF still refers to material marked for removal. Nothing was saved. Ask the sender for a flattened copy, or print to a new PDF, reopen it, and mark the areas again.".into());
         }
         for (old, raw) in &sealed {
             if let Some(r) = id(old)

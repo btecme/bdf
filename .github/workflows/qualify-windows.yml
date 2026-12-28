@@ -131,13 +131,15 @@ jobs:
         if: steps.reuse.outputs.reuse != 'true'
         shell: pwsh
         run: |
-          $v0 = (Get-Content "$env:RUNNER_TEMP\qual\versions.txt")[0]
+          # qualify-build writes the workspace version and its next patch.
+          $v0, $v1 = Get-Content "$env:RUNNER_TEMP\qual\versions.txt"
+          if ([version]$v1 -le [version]$v0) { throw "Expected an upgrade from $v0, got $v1" }
           $app = "$env:RUNNER_TEMP\interrupt-app"
           New-Item -ItemType Directory -Path $app -Force | Out-Null
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           [IO.Compression.ZipFile]::ExtractToDirectory("$env:RUNNER_TEMP\qual\packages\$v0\bdf-$v0-windows-x64-portable.zip", "$env:RUNNER_TEMP\interrupt-x")
           Get-ChildItem (Get-ChildItem "$env:RUNNER_TEMP\interrupt-x" -Directory | Select-Object -First 1).FullName -Force | Move-Item -Destination $app
-          ./packaging/windows/test-updater-interrupt.ps1 -BdfDir $app -KeyFile "$env:RUNNER_TEMP\private\dev.key" -Rounds 14
+          ./packaging/windows/test-updater-interrupt.ps1 -BdfDir $app -FeedVersion $v1 -KeyFile "$env:RUNNER_TEMP\private\dev.key" -Rounds 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qualify-material

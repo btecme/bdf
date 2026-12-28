@@ -372,4 +372,15 @@ fn a_printer_without_two_sided_printing_points_to_its_properties() {
     h.state_mut().print_draft.printer = Some("Office PS".into());
     h.run_steps(2);
     h.get_by_label_contains(note);
+
+    // Switching to PDF hides the driver notice without moving the action out from under a click.
+    let out = std::env::temp_dir().join(format!("pdfcraft-print-switch-{}.pdf", std::process::id()));
+    h.state_mut().save_override = Some(out.to_string_lossy().into_owned());
+    h.state_mut().print_draft.printer = None;
+    h.run_steps(1);
+    h.get_by_label("Save as PDF").click();
+    h.run_steps(3);
+    assert_eq!(h.state().dialog, None);
+    assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF-"));
+    std::fs::remove_file(out).unwrap();
 }

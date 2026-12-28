@@ -172,7 +172,7 @@ fn kerning_spacing_scaling_and_line_operators_are_honoured() {
     assert_eq!(r.glyphs, 3, "{r:?}");
     let c = content(&doc, 0);
     assert!(c.contains("[(AB) -1700 ( D)] TJ"), "{c}");
-    assert!(c.contains("T*\n[(E) -700] TJ"), "{c}");
+    assert!(c.contains("T*\n[(E)] TJ"), "{c}");
     assert!(c.contains("1 Tw\n0 Tc\nT*\n[-500 (H)] TJ"), "{c}");
     // Everything else stays readable where it was.
     assert_eq!(under(&mut doc, 0, &[[20.0, 195.0, 30.0, 210.0]]), 1, "D");
@@ -1390,4 +1390,383 @@ fn group4_scan_round_trip() {
                 .any(|(_, o)| matches!(&*o,Object::Stream(s) if s.dict.name(b"Filter")==Some(b"FlateDecode") && s.decoded().unwrap()==[15;8]))
         );
     }
+}
+
+fn statement(second: &[u8], extra: &str) -> Document {
+    let mut doc = pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 2 /MediaBox [0 0 300 300] /Resources 12 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+        stream("", b"q 40 0 0 20 20 90 cm /Logo Do Q BT /F1 10 Tf 70 100 Td (BILL1234) Tj ET"),
+        FONT.replace("95 0 R", "6 0 R").into_bytes(),
+        widths(),
+        stream("/Subtype /Image /Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Metadata 13 0 R", b"LOGO"),
+        format!("<< /Type /Page /Parent 2 0 R /Contents 9 0 R {extra} >>").into_bytes(),
+        stream("", second),
+        stream("/Subtype /Form /BBox [0 0 300 300] /Resources << /XObject << /Inner 11 0 R >> >>", b"/Inner Do"),
+        stream("/Subtype /Form /BBox [0 0 300 300] /Resources << /XObject << /Brand 7 0 R /Other 7 0 R >> >>", b"q 40 0 0 20 20 90 cm /Brand Do Q"),
+        b"<< /Font << /F1 5 0 R >> /XObject << /Logo 7 0 R /Header 10 0 R >> >>".to_vec(),
+        stream("", b"EXTRA123"),
+    ]);
+    mark(&mut doc, 0, &[[10., 80., 140., 120.]], "");
+    doc
+}
+
+#[test]
+fn statement_headers_follow_the_drawn_resources() {
+    for second in [b"/Header Do".as_slice(), b"/Logo Do", b""] {
+        let mut doc = statement(second, "");
+        apply(&mut doc, None).unwrap();
+        assert_no_secret(&doc, b"BILL1234");
+        assert_no_secret(&doc, b"EXTRA123");
+        let mut saved = reopen(&doc);
+        assert_eq!(under(&mut saved, 0, &[[10., 80., 140., 120.]]), 0);
+        if second.is_empty() {
+            assert_no_secret(&doc, b"LOGO");
+        } else {
+            assert_eq!(under(&mut saved, 1, &[[0., 0., 300., 300.]]), 1);
+        }
+    }
+}
+
+#[test]
+fn statement_auxiliary_references() {
+    for extra in ["/Thumb 7 0 R", "/PieceInfo << /App << /Private 7 0 R >> >>"] {
+        let mut doc = statement(b"", extra);
+        apply(&mut doc, None).unwrap();
+        assert_no_secret(&doc, b"LOGO");
+        assert_no_secret(&doc, b"BILL1234");
+    }
+}
+
+#[test]
+fn statement_ambiguous_references_keep_the_marks() {
+    for extra in [
+        "/Custom 7 0 R",
+        "/Annots [<< /Subtype /Stamp /AP << /N 7 0 R >> >>]",
+        "/B [<< /T << /F 7 0 R >> >>]",
+        "/Resources << /Pattern << /P 7 0 R >> >>",
+        "/Resources << /ExtGState << /G << /SMask << /G 7 0 R >> >> >> >>",
+    ] {
+        let mut doc = statement(b"", extra);
+        assert_atomic_refusal(&mut doc);
+    }
+    let mut doc = statement(b"/Logo Do", "/Custom 7 0 R");
+    assert_atomic_refusal(&mut doc);
+}
+
+#[test]
+fn statement_secondary_drawings_require_known_use() {
+    for (holder, kind) in [
+        ("/Annots [<< /Type /Annot /Subtype /Stamp /Rect [0 0 30 30] /AP << /N 14 0 R >> >>]", "/Subtype /Form"),
+        ("/Resources << /Pattern << /P 14 0 R >> >>", "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /XStep 30 /YStep 30"),
+        ("/Resources << /ExtGState << /G << /SMask << /S /Alpha /G 14 0 R >> >> >> >>", "/Subtype /Form /Group << /S /Transparency >>"),
+    ] {
+        for drawn in [false, true] {
+            let mut doc = statement(b"", "");
+            let mut dict =
+                pdfcraft_cos::Lexer::new(format!("<< {kind} /BBox [0 0 30 30] /Resources << /XObject << /Logo 7 0 R >> >> >>").as_bytes(), 0)
+                    .object()
+                    .unwrap()
+                    .as_dict()
+                    .unwrap()
+                    .clone();
+            dict.set(b"Type".to_vec(), Object::name(if kind.starts_with("/Type") { "Pattern" } else { "XObject" }));
+            let body = if drawn { b"/Logo Do".as_slice() } else { b"0 0 30 30 re f" };
+            let extra = doc.add(Object::Stream(Stream::flate(dict, body)));
+            // Use the generated stream, independent of annotation object numbering.
+            let value = pdfcraft_cos::Lexer::new(format!("<< {} >>", holder.replace("14 0 R", &format!("{} 0 R", extra.num))).as_bytes(), 0)
+                .object()
+                .unwrap();
+            for (k, v) in value.as_dict().unwrap().iter() {
+                let value = if let Object::Array(items) = v {
+                    Object::Array(items.iter().map(|item| Object::Ref(doc.add(item.clone()))).collect())
+                } else {
+                    v.clone()
+                };
+                doc.update_dict(ObjRef::new(8, 0), |d| d.set(k.clone(), value)).unwrap();
+            }
+            if drawn {
+                assert_atomic_refusal(&mut doc);
+            } else {
+                apply(&mut doc, None).unwrap();
+                assert_no_secret(&doc, b"LOGO");
+            }
+        }
+    }
+}
+
+#[test]
+fn statement_tagged_link_round_trip() {
+    for kid in ["<< /Type /OBJR /Obj 7 0 R /Pg 3 0 R >>", "[10 0 R]"] {
+        let mut doc = one_page(
+            b"BT /F1 10 Tf 20 100 Td (BILL1234) Tj ET",
+            "",
+            vec![
+                b"<< /Type /Annot /Subtype /Link /Rect [20 90 90 120] /A << /S /URI /URI (BILL1234) >> >>".to_vec(),
+                b"<< /Type /StructTreeRoot /K 9 0 R >>".to_vec(),
+                format!("<< /Type /StructElem /S /Link /P 8 0 R /K {kid} /Alt (BILL1234) /ActualText (BILL1234) >>").into_bytes(),
+                b"<< /Type /OBJR /Obj 7 0 R /Pg 3 0 R >>".to_vec(),
+            ],
+        );
+        doc.update_dict(ObjRef::new(3, 0), |d| d.set(b"Annots".to_vec(), Object::Array(vec![Object::Ref(ObjRef::new(7, 0))]))).unwrap();
+        doc.update_dict(doc.root().unwrap(), |d| d.set(b"StructTreeRoot".to_vec(), Object::Ref(ObjRef::new(8, 0)))).unwrap();
+        mark(&mut doc, 0, &[[10., 85., 100., 125.]], "");
+        apply(&mut doc, None).unwrap();
+        assert_no_secret(&doc, b"BILL1234");
+        let saved = reopen(&doc);
+        assert!(saved.get(saved.root().unwrap()).as_dict().unwrap().contains(b"StructTreeRoot"));
+    }
+}
+
+#[test]
+fn statement_content_arrays_and_subsequent_saves() {
+    let mut doc = statement(b"", "");
+    doc.update_dict(ObjRef::new(8, 0), |d| d.set(b"Contents".to_vec(), Object::Array(vec![Object::Ref(ObjRef::new(4, 0))]))).unwrap();
+    doc.update_dict(ObjRef::new(4, 0), |d| d.set(b"Metadata".to_vec(), Object::Ref(ObjRef::new(13, 0)))).unwrap();
+    apply(&mut doc, None).unwrap();
+    let saved = reopen(&doc);
+    assert!(!content(&saved, 0).contains("BILL1234"));
+    assert!(content(&saved, 1).contains("BILL1234"));
+    assert_no_secret(&doc, b"EXTRA123");
+    for original in [4, 7, 13] {
+        let mut changed = doc.clone();
+        changed.update_dict(changed.root().unwrap(), |d| d.set(b"Private".to_vec(), Object::Ref(ObjRef::new(original, 0)))).unwrap();
+        let error = write_full(&changed, &Default::default()).unwrap_err();
+        assert!(error.to_string().contains("Nothing was saved"));
+    }
+}
+
+#[test]
+fn statement_soft_mask_is_copied_with_its_image() {
+    let mut doc = statement(b"/Logo Do", "");
+    let mut mask = doc.get(ObjRef::new(7, 0)).as_dict().unwrap().clone();
+    mask.set(b"ColorSpace".to_vec(), Object::name("DeviceGray"));
+    let alpha = doc.add(Object::Stream(Stream::flate(mask, b"ABCD")));
+    doc.update_dict(ObjRef::new(7, 0), |d| d.set(b"SMask".to_vec(), Object::Ref(alpha))).unwrap();
+    let mut ambiguous = doc.clone();
+    ambiguous.update_dict(ambiguous.root().unwrap(), |d| d.set(b"Private".to_vec(), Object::Ref(alpha))).unwrap();
+    assert_atomic_refusal(&mut ambiguous);
+    apply(&mut doc, None).unwrap();
+    assert_no_secret(&doc, b"EXTRA123");
+    let saved = reopen(&doc);
+    let page = &pdfcraft_model::pages(&saved)[1];
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap());
+    let xo = saved.resolve(res.as_dict().unwrap().get(b"XObject").unwrap());
+    let logo = saved.resolve(xo.as_dict().unwrap().get(b"Logo").unwrap());
+    let mask = saved.resolve(logo.as_dict().unwrap().get(b"SMask").unwrap());
+    let Object::Stream(s) = &*mask else { panic!() };
+    assert_eq!(s.decoded().unwrap(), b"ABCD");
+}
+
+#[test]
+fn statement_form_cycles_are_not_inferred_as_unused() {
+    let mut doc = statement(b"/Header Do", "");
+    doc.set(
+        ObjRef::new(10, 0),
+        Object::Stream(Stream::flate(
+            pdfcraft_cos::Lexer::new(b"<< /Subtype /Form /BBox [0 0 100 100] >>", 0).object().unwrap().as_dict().unwrap().clone(),
+            b"/Header Do",
+        )),
+    );
+    assert_atomic_refusal(&mut doc);
+}
+
+#[test]
+fn statement_article_and_appearance_references() {
+    let mut doc = statement(b"/Header Do", "");
+    let page = ObjRef::new(3, 0);
+    let thread = doc.add(Object::Dict(Dict::new()));
+    let mut bead = Dict::new();
+    bead.set(b"P".to_vec(), Object::Ref(page));
+    bead.set(b"T".to_vec(), Object::Ref(thread));
+    bead.set(b"R".to_vec(), Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(300), Object::Int(300)]));
+    let bead = doc.add(Object::Dict(bead));
+    doc.update_dict(bead, |d| {
+        d.set(b"N".to_vec(), Object::Ref(bead));
+        d.set(b"V".to_vec(), Object::Ref(bead));
+    })
+    .unwrap();
+    doc.update_dict(thread, |d| d.set(b"F".to_vec(), Object::Ref(bead))).unwrap();
+    doc.update_dict(page, |d| d.set(b"B".to_vec(), Object::Array(vec![Object::Ref(bead)]))).unwrap();
+    doc.update_dict(doc.root().unwrap(), |d| d.set(b"Threads".to_vec(), Object::Array(vec![Object::Ref(thread)]))).unwrap();
+    let mut indirect = doc.clone();
+    indirect.update_dict(thread, |d| d.set(b"Private".to_vec(), Object::Ref(ObjRef::new(4, 0)))).unwrap();
+    assert_atomic_refusal(&mut indirect);
+    apply(&mut doc, None).unwrap();
+    let saved = reopen(&doc);
+    assert!(saved.get(saved.root().unwrap()).as_dict().unwrap().contains(b"Threads"));
+    assert_no_secret(&doc, b"BILL1234");
+
+    let mut note = one_page(
+        b"",
+        "",
+        vec![
+            b"<< /Subtype /Stamp /Rect [10 90 70 120] /AP << /N 8 0 R >> >>".to_vec(),
+            stream("/Subtype /Form /BBox [0 0 60 30]", b"% NOTE123\n0 0 60 30 re f"),
+        ],
+    );
+    note.update_dict(page, |d| d.set(b"Annots".to_vec(), Object::Array(vec![Object::Ref(ObjRef::new(7, 0))]))).unwrap();
+    mark(&mut note, 0, &[[0., 80., 100., 130.]], "");
+    let mut alias = note.clone();
+    alias.update_dict(alias.root().unwrap(), |d| d.set(b"Private".to_vec(), Object::Ref(ObjRef::new(8, 0)))).unwrap();
+    assert_atomic_refusal(&mut alias);
+    apply(&mut note, None).unwrap();
+    assert_no_secret(&note, b"NOTE123");
+}
+
+#[test]
+fn text_lines_use_only_the_positions_needed_for_drawing() {
+    let mut doc = one_page(b"BT /F1 10 Tf 12 200 Td (ABC) Tj [-105.6 (DE)] TJ 17 0 Td (F) Tj 1 0 0 1 20 100 Tm (KEEP) Tj (GG) Tj ET", "", vec![]);
+    mark(&mut doc, 0, &[[0., 180., 130., 230.], [40., 95., 75., 115.]], "");
+    apply(&mut doc, None).unwrap();
+    let saved = reopen(&doc);
+    let c = content(&saved, 0);
+    assert!(c.contains("KEEP") && !c.contains("TJ") && !c.contains(" Td") && !c.contains("200"), "{c}");
+}
+
+#[test]
+fn line_spacing_across_streams_sizes_and_scales() {
+    let mut doc =
+        one_page(b"BT /F1 10 Tf 10 100 Td (AB12) Tj [100 (34)] TJ", "", vec![stream("", b"/F1 20 Tf 50 Tz (56) Tj /F1 10 Tf 100 Tz [(78CD)] TJ ET")]);
+    doc.update_dict(ObjRef::new(3, 0), |d| {
+        d.set(b"Contents".to_vec(), Object::Array(vec![Object::Ref(ObjRef::new(4, 0)), Object::Ref(ObjRef::new(7, 0))]))
+    })
+    .unwrap();
+    let after = [[59., 95., 69., 110.]];
+    assert_eq!(under(&mut doc, 0, &after), 2);
+    mark(&mut doc, 0, &[[20., 95., 59., 115.]], "");
+    apply(&mut doc, None).unwrap();
+    let mut saved = reopen(&doc);
+    let c = content(&saved, 0);
+    assert_eq!(under(&mut saved, 0, &after), 2, "{c}");
+    let moves: Vec<_> = pdfcraft_content::parse(c.as_bytes())
+        .ops
+        .iter()
+        .filter(|op| op.is("TJ"))
+        .flat_map(|op| op.operands[0].as_array().unwrap())
+        .filter_map(Object::as_f64)
+        .collect();
+    assert_eq!(moves, [-3900.0], "{c}");
+}
+
+#[test]
+fn relative_origins_keep_the_following_line_in_place() {
+    let mut doc = one_page(b"BT /F1 10 Tf 12 TL 10 120 Td (A) Tj 5 0 Td (BC) Tj 10 0 Td (DE) Tj 10 0 Td (F) Tj (G) ' ET", "", vec![]);
+    mark(&mut doc, 0, &[[15., 117., 35., 132.]], "");
+    apply(&mut doc, None).unwrap();
+    let mut saved = reopen(&doc);
+    let c = content(&saved, 0);
+    assert_eq!(under(&mut saved, 0, &[[35., 105., 40., 130.]]), 2, "{c}");
+    assert!(c.contains("25 0 Td") && !c.contains("TJ"), "{c}");
+}
+
+#[test]
+fn page_local_font_resources_and_document_information() {
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Metadata 8 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 300] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources 5 0 R /Contents 6 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 9 0 R >> >> /Contents 7 0 R >>".to_vec(),
+        format!(
+            "<< /ExtGState << /GS1 << /ca 1 >> >> /Font << {} >> >>",
+            (1..=8).map(|i| format!("/F{i} {} 0 R", 9 + 3 * (i - 1))).collect::<Vec<_>>().join(" ")
+        )
+        .into_bytes(),
+        stream("", (1..=8).map(|i| format!("/GS1 gs BT /F{i} 10 Tf 10 {} Td (ABC) Tj ET\n", 20 * i)).collect::<String>().as_bytes()),
+        stream("", b"BT /F1 10 Tf 10 100 Td (Keep) Tj ET"),
+        stream("/Type /Metadata /Subtype /XML", b"<xmp/>"),
+    ];
+    for i in 1..=8 {
+        let r = 9 + 3 * (i - 1);
+        objects.push(format!("<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Example{i} /FontDescriptor << /Type /FontDescriptor /FontFile2 {} 0 R >> /ToUnicode {} 0 R >>",r+1,r+2).into_bytes());
+        objects.push(stream("", format!("FontData{i}").as_bytes()));
+        objects.push(stream("", format!("% MapData{i}").as_bytes()));
+    }
+    let mut doc = pdf(objects);
+    let info = doc.add(pdfcraft_cos::Lexer::new(b"<< /Author (ExampleAuthor) /Creator (ExampleCreator) >>", 0).object().unwrap());
+    doc.trailer_mut().set(b"Info".to_vec(), Object::Ref(info));
+    mark(&mut doc, 0, &[[0., 0., 300., 300.]], "");
+    apply(&mut doc, None).unwrap();
+    let mut saved = reopen(&doc);
+    let pages = pdfcraft_model::pages(&saved);
+    let resources = saved.resolve(pages[0].dict.get(b"Resources").unwrap());
+    assert!(!resources.as_dict().unwrap().contains(b"Font"));
+    assert!(!content(&saved, 0).contains("Tf"));
+    for i in 2..=8 {
+        assert_no_secret(&doc, format!("FontData{i}").as_bytes());
+        assert_no_secret(&doc, format!("MapData{i}").as_bytes());
+    }
+    assert!(content(&saved, 1).contains("Keep"));
+    assert_eq!(under(&mut saved, 1, &[[0., 0., 300., 300.]]), 4);
+    let info = saved.resolve(saved.trailer().get(b"Info").unwrap());
+    for key in [b"Author".as_slice(), b"Creator"] {
+        assert!(info.as_dict().unwrap().contains(key));
+    }
+    assert!(!saved.get(saved.root().unwrap()).as_dict().unwrap().contains(b"Metadata"));
+    sanitize::remove_hidden(&mut saved, &[sanitize::Hidden::Metadata]).unwrap();
+    assert_no_secret(&saved, b"ExampleAuthor");
+    assert_no_secret(&saved, b"ExampleCreator");
+}
+
+#[test]
+fn structure_branches_preserve_the_indices_of_retained_content() {
+    let mut doc = one_page(
+        b"/P << /MCID 0 >> BDC BT /F1 10 Tf 10 200 Td (ABC) Tj ET EMC /P << /MCID 1 >> BDC BT /F1 10 Tf 10 100 Td (Public) Tj ET EMC",
+        "",
+        vec![
+            b"<< /Type /StructTreeRoot /K 8 0 R /ParentTree 12 0 R >>".to_vec(),
+            b"<< /S /Document /P 7 0 R /K [9 0 R 11 0 R] >>".to_vec(),
+            b"<< /S /Sect /P 8 0 R /Pg 3 0 R /K 10 0 R /T (SectionOne) >>".to_vec(),
+            b"<< /S /P /P 9 0 R /K 0 /A << /O /Layout /Width 21 >> >>".to_vec(),
+            b"<< /S /P /P 8 0 R /Pg 3 0 R /K 1 /T (SectionTwo) >>".to_vec(),
+            b"<< /Nums [0 13 0 R] >>".to_vec(),
+            b"[10 0 R 11 0 R]".to_vec(),
+        ],
+    );
+    doc.update_dict(doc.root().unwrap(), |d| d.set(b"StructTreeRoot".to_vec(), Object::Ref(ObjRef::new(7, 0)))).unwrap();
+    doc.update_dict(ObjRef::new(3, 0), |d| d.set(b"StructParents".to_vec(), Object::Int(0))).unwrap();
+    mark(&mut doc, 0, &[[0., 190., 90., 215.]], "");
+    apply(&mut doc, None).unwrap();
+    assert_no_secret(&doc, b"SectionOne");
+    let saved = reopen(&doc);
+    let root = saved.resolve(saved.get(saved.root().unwrap()).as_dict().unwrap().get(b"StructTreeRoot").unwrap());
+    let tree = root.as_dict().unwrap();
+    let parent = saved.resolve(tree.get(b"ParentTree").unwrap());
+    let entries = saved.resolve(&parent.as_dict().unwrap().get(b"Nums").unwrap().as_array().unwrap()[1]);
+    let slots = entries.as_array().unwrap();
+    assert!(matches!(slots[0], Object::Null));
+    let body = saved.resolve(tree.get(b"K").unwrap());
+    assert_eq!(body.as_dict().unwrap().get(b"K").unwrap().as_array().unwrap(), &[slots[1].clone()]);
+    assert_eq!(saved.resolve(&slots[1]).as_dict().unwrap().int(b"K"), Some(1));
+}
+
+#[test]
+fn page_fonts_follow_graphics_state() {
+    let mut doc = one_page(b"BT /F1 10 Tf 10 100 Td (A) Tj ET q BT /F2 10 Tf 10 200 Td (BCD) Tj ET Q BT 40 100 Td (E) Tj ET", "", vec![]);
+    doc.update_dict(ObjRef::new(3, 0), |p| {
+        let Object::Dict(res) = p.get_mut(b"Resources").unwrap() else { panic!() };
+        let Object::Dict(fonts) = res.get_mut(b"Font").unwrap() else { panic!() };
+        fonts.set(b"F2".to_vec(), Object::Ref(ObjRef::new(5, 0)));
+    })
+    .unwrap();
+    mark(&mut doc, 0, &[[0., 190., 90., 215.]], "");
+    apply(&mut doc, None).unwrap();
+    let mut saved = reopen(&doc);
+    assert_eq!(under(&mut saved, 0, &[[0., 90., 70., 110.]]), 2);
+    let page = pdfcraft_model::pages(&saved).remove(0);
+    let res = saved.resolve(page.dict.get(b"Resources").unwrap());
+    let fonts = saved.resolve(res.as_dict().unwrap().get(b"Font").unwrap());
+    assert!(fonts.as_dict().unwrap().contains(b"F1") && !fonts.as_dict().unwrap().contains(b"F2"));
+}
+
+#[test]
+fn line_leading_is_available_in_the_next_text_object() {
+    let mut doc = one_page(b"BT /F1 10 Tf 12 220 Td 37 -16 TD (ABC) Tj ET BT 12 100 Td (Keep) ' ET", "", vec![]);
+    mark(&mut doc, 0, &[[0., 190., 120., 225.]], "");
+    apply(&mut doc, None).unwrap();
+    let mut saved = reopen(&doc);
+    let c = content(&saved, 0);
+    assert!(c.contains("16 TL") && !c.contains("TD") && !c.contains("220") && !c.contains("TJ"), "{c}");
+    assert_eq!(under(&mut saved, 0, &[[12., 81., 32., 92.]]), 4);
 }

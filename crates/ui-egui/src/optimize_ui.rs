@@ -7,7 +7,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use egui::{Align, Layout};
 use pdfcraft_engine::optimize::{Compression, ImageSettings, QUALITIES, Settings};
 use pdfcraft_engine::optimizer::{OptimizeStage, Optimized};
 use pdfcraft_engine::{DocId, EditError, Hidden, OptimizeReport};
@@ -213,7 +212,7 @@ pub(crate) fn body(ui: &mut egui::Ui, d: &mut OptimizeDraft, t: &Tokens) -> (boo
         if widgets::pill_button(ui, tl!("Audit space usage…"), false).clicked() {
             d.audit = true;
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        crate::widgets::dialog_buttons_right(ui, |ui| {
             if widgets::pill_button(ui, tl!("OK"), true).clicked() {
                 ok = true;
             }
@@ -244,18 +243,18 @@ pub(crate) fn audit_body(ui: &mut egui::Ui, rows: &[pdfcraft_engine::optimize::S
                 tl!(r.category.label()).to_string()
             };
             ui.label(category);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(r.bytes.to_string()));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(format!("{:.2}%", r.percent)));
+            crate::widgets::dialog_buttons_right(ui, |ui| ui.label(r.bytes.to_string()));
+            crate::widgets::dialog_buttons_right(ui, |ui| ui.label(format!("{:.2}%", r.percent)));
             ui.end_row();
         }
         ui.label(egui::RichText::new(tl!("Total")).strong());
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(egui::RichText::new(total.to_string()).strong()));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(egui::RichText::new("100.00%").strong()));
+        crate::widgets::dialog_buttons_right(ui, |ui| ui.label(egui::RichText::new(total.to_string()).strong()));
+        crate::widgets::dialog_buttons_right(ui, |ui| ui.label(egui::RichText::new("100.00%").strong()));
         ui.end_row();
     });
     ui.add_space(12.0);
     let mut ok = false;
-    ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| ok = widgets::pill_button(ui, tl!("OK"), true).clicked()));
+    ui.horizontal(|ui| crate::widgets::dialog_buttons_right(ui, |ui| ok = widgets::pill_button(ui, tl!("OK"), true).clicked()));
     ok
 }
 

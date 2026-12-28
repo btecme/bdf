@@ -196,10 +196,10 @@ fn content_pass(doc: &mut Document, text: bool, layers: bool, write: bool) -> Re
                         _ => Vec::new(),
                     })
                     .collect();
-                crate::interp::prune(&mut xo, &out.replaced, &page_content);
                 for (n, r) in &out.xobjects {
                     xo.set(n.clone(), Object::Ref(*r));
                 }
+                crate::interp::prune(doc, &mut xo, &out.replaced, &page_content);
                 res.set(b"XObject".to_vec(), Object::Dict(xo));
             }
             doc.update_dict(page.obj, |d| {

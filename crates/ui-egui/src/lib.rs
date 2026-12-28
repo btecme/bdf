@@ -2561,6 +2561,11 @@ impl PdfCraftApp {
             }
             ("notice", Some(v)) => v.notice_dismissed = value == "off",
             ("quick", _) => {
+                if value == "redact"
+                    && let Some(doc) = self.active_ids().and_then(|(_, id)| self.session.get(id))
+                {
+                    doc.check_redaction().map_err(|e| e.to_string())?;
+                }
                 // `--quick select|hand|note|freetext|highlight|underline|strikeout|ink|line|arrow|square|circle`
                 self.quick_tool = match value {
                     "select" => QuickTool::Select,
@@ -2753,6 +2758,12 @@ impl PdfCraftApp {
         // ⌘C arrives as a Copy event on most platforms.
         let copy = ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Copy)));
         if !copy || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        // A selected added item copies as itself (see content_ui::keys), not as the page text behind it.
+        let editing_content =
+            (self.left_open && self.left == LeftPanel::Tool("edit")) || matches!(self.quick_tool, QuickTool::AddText | QuickTool::EditText);
+        if editing_content && self.views.get(i).is_some_and(|v| v.content.selected.is_some()) {
             return;
         }
         let Some((id, text)) = self.views.get(i).and_then(|v| Some((v.id, v.selected_text()?))) else { return };

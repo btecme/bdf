@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 
-use egui::{Align, Layout};
 use pdfcraft_cos::ObjRef;
 use pdfcraft_engine::DocId;
 use pdfcraft_engine::a11y::{Category, Options, Report, Rule, Status};
@@ -135,7 +134,7 @@ pub(crate) fn options_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens)
     ui.add_space(10.0);
     let (mut start, mut cancel) = (false, false);
     ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        crate::widgets::dialog_buttons_right(ui, |ui| {
             if widgets::pill_button(ui, tl!("Start Checking"), true).clicked() {
                 start = true;
             }
@@ -193,7 +192,7 @@ pub(crate) fn panel(ui: &mut egui::Ui, t: &Tokens, state: &mut A11yState, doc: D
             })
             .color(t.text_muted),
         );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        crate::widgets::dialog_buttons_right(ui, |ui| {
             if widgets::pill_button(ui, tl!("Check again"), false).clicked() {
                 action = Some(PanelAction::CheckAgain);
             }
@@ -548,9 +547,7 @@ pub(crate) fn alt_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> 
     if n == 0 {
         ui.label(egui::RichText::new(tl!("This document has no tagged figures.")).color(t.text_muted));
         let mut cancel = false;
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| cancel = widgets::pill_button(ui, tl!("Close"), true).clicked())
-        });
+        ui.horizontal(|ui| crate::widgets::dialog_buttons_right(ui, |ui| cancel = widgets::pill_button(ui, tl!("Close"), true).clicked()));
         return (false, cancel);
     }
     d.index = d.index.min(n - 1);
@@ -595,7 +592,7 @@ pub(crate) fn alt_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> 
         if ui.add_enabled_ui(i + 1 < n, |ui| icons::button(ui, "chevron-right", 28.0, false, tl!("Next figure"))).inner.clicked() {
             d.index += 1;
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        crate::widgets::dialog_buttons_right(ui, |ui| {
             if widgets::pill_button(ui, tl!("Save & Close"), true).clicked() {
                 save = true;
             }

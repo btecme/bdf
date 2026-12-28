@@ -105,6 +105,11 @@ impl PdfCraftApp {
 
     fn execute_unguarded(&mut self, id: &str) -> bool {
         let Some(spec) = commands::command(id) else { return false };
+        // Redaction commands stay discoverable on restricted PDFs so the user learns why
+        // they cannot mark this file before making selections or opening a marking dialog.
+        if matches!(id, "redact.mark" | "redact.pages" | "redact.search" | "redact.apply") && !self.check_redaction() {
+            return false;
+        }
         if !self.command_enabled(spec) {
             let why = match spec.needs {
                 commands::Needs::Undo => tl!("Nothing to undo").to_string(),
@@ -746,6 +751,55 @@ pub(crate) fn registry_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui, menu: &str
 mod tests {
     use super::*;
     use egui::os::OperatingSystem;
+
+    /// Synthetic restricted PDF: no file access or external fixtures.
+    fn restricted_redaction_app(owner: bool) -> PdfCraftApp {
+        let bytes = pdfcraft_engine::Session::new().create_blank(200.0, 300.0, 1).unwrap();
+        let mut doc = pdfcraft_cos::Document::open(bytes).unwrap();
+        doc.set_encryption(&pdfcraft_cos::NewEncryption {
+            algorithm: pdfcraft_cos::Algorithm::Aes256,
+            user_password: "",
+            owner_password: "owner",
+            permissions: 0,
+            encrypt_metadata: true,
+            seed: [7; 32],
+        })
+        .unwrap();
+        let bytes = pdfcraft_cos::write_full(&doc, &Default::default()).unwrap();
+        let mut app = PdfCraftApp::new();
+        app.run_inline = true;
+        app.open_bytes("restricted.pdf", None, bytes).unwrap();
+        if owner {
+            let (_, id) = app.active_ids().unwrap();
+            app.session.unlock(id, "owner").unwrap();
+        }
+        app
+    }
+
+    #[test]
+    fn encrypted_redaction_routes_refuse_before_tool_or_dialog_changes() {
+        for owner in [false, true] {
+            let mut app = restricted_redaction_app(owner);
+            let (_, id) = app.active_ids().unwrap();
+            for command in ["redact.mark", "redact.pages", "redact.search", "redact.apply"] {
+                assert!(!app.execute(command), "{command}");
+                assert!(app.quick_tool != crate::QuickTool::Redact);
+                assert!(app.dialog.is_none());
+                assert!(app.toast.as_ref().unwrap().0.contains(if owner { "unencrypted copy" } else { "author restricted editing" }));
+            }
+            assert!(app.set_option("quick", "redact").unwrap_err().contains("Document Properties > Security"));
+            app.redact_pages();
+            app.redact_search.text = "Sample".into();
+            assert_eq!(app.redact_search(), 0);
+            let mark = app.redact_prefs.mark(0, vec![pdfcraft_engine::rect_quad([10.0, 10.0, 40.0, 40.0])], "");
+            assert!(!app.apply_edit(mark));
+            let doc = app.session.get(id).unwrap();
+            assert_eq!(doc.redaction_marks(), 0);
+            assert!(!doc.dirty);
+            assert!(doc.can_undo().is_none());
+            assert!(doc.security_summary().is_some());
+        }
+    }
 
     #[test]
     fn localized_shortcut_labels_follow_language_and_platform() {

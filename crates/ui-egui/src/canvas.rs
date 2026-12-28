@@ -2129,6 +2129,14 @@ pub fn shortcuts(view: &mut DocView, ctx: &egui::Context) {
 const KEY_SCROLL_LINE: f32 = 40.0;
 
 pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
+    // The tool survives tab switches and can be chosen before opening a document. Refuse it
+    // before any canvas selection is turned into a mark, with the same guidance as commands.
+    if app.quick_tool == QuickTool::Redact
+        && let Some(error) = app.session.get(app.views[index].id).and_then(|doc| doc.check_redaction().err())
+    {
+        app.quick_tool = QuickTool::Select;
+        app.notify_error(error);
+    }
     let t = Tokens::get(ui.ctx());
     // Keyboard scrolling applies to this frame's page view only, never later.
     let key_scroll = std::mem::take(&mut app.views[index].key_scroll);
@@ -2437,6 +2445,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let mut field_props = false;
     let mut field_placed = false;
     let can_modify = doc.allows_modification();
+    let can_redact = can_modify && doc.check_redaction().is_ok();
     if preparing {
         crate::prepare::after_refresh(view, &form);
     } else {
@@ -2772,7 +2781,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
                     && crate::forms_ui::page_input(ui, &resp, &xf, i, info, &form, can_fill, view)
             };
             // Redact draws boxes off text; so does Highlight (an area highlight, as in Acrobat).
-            let area_tool = tool == QuickTool::Redact && can_modify || tool == QuickTool::Comment(comments::CommentTool::Highlight) && allowed;
+            let area_tool = tool == QuickTool::Redact && can_redact || tool == QuickTool::Comment(comments::CommentTool::Highlight) && allowed;
             let boxing = area_tool && {
                 let text = view.page_text(i);
                 let over_text = |p: Pos2| {
@@ -2784,6 +2793,10 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             let image_owns_pointer = tool == QuickTool::EditText && crate::edit_text_ui::image_owns_pointer(ui, &xf, i, info, view);
             let on_objects =
                 !image_owns_pointer && tool == QuickTool::EditText && can_modify && crate::object_ui::page_input(ui, &resp, &xf, i, doc, view);
+            if resp.secondary_clicked() {
+                // Set again below when added content takes the click.
+                view.content.menu_at = None;
+            }
             let on_content = !on_objects && editing_content && can_modify && {
                 crate::content_ui::page_input(ui, &resp, &xf, i, info, &added, tool == QuickTool::AddText, &text_style, view)
                     || tool == QuickTool::AddText
@@ -2980,7 +2993,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             }
             crate::image_pick::paint(painter, &xf, i, info, view);
             comments::page_after_text(&resp, &pcx, view);
-            if tool == QuickTool::Redact && can_modify {
+            if tool == QuickTool::Redact && can_redact {
                 crate::redact_ui::after_text(&resp, i, info, view);
             }
             if area_tool {
@@ -3194,6 +3207,10 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
                 }
                 return;
             }
+            // Edit mode: added text and images have their own menu (Copy, Paste, turn, Delete).
+            if editing_content && view.comments.selected.is_none() && crate::content_ui::context_menu(ui, view, info, &added, can_modify) {
+                return;
+            }
             // Over a picture (and no comment): Copy Image, as in Acrobat's page menu.
             let mut copy_image = None;
             if view.comments.selected.is_none()
@@ -3373,7 +3390,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         crate::prepare::keys(ui.ctx(), view);
     }
     if editing_content {
-        crate::content_ui::keys(ui.ctx(), view);
+        crate::content_ui::keys(ui.ctx(), view, info, &added, &text_style);
     }
     if tool == QuickTool::Link {
         crate::link_ui::keys(ui.ctx(), view);

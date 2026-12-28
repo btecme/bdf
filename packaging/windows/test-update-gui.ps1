@@ -23,12 +23,19 @@ param(
     [string]$FeedScript,
     [int]$Port = 8089,
     [string]$EvidenceDir,
-    [string]$FromVersion = '0.8.0',
-    [string]$ToVersion = '0.8.1'
+    [string]$FromVersion,
+    [string]$ToVersion
 )
 $ErrorActionPreference = 'Stop'
 $BdfDir = (Resolve-Path $BdfDir).Path
 $FeedDir = (Resolve-Path $FeedDir).Path
+if (-not $FromVersion) { $FromVersion = (Get-Content -LiteralPath (Join-Path $BdfDir 'bdf-package.json') -Raw | ConvertFrom-Json).version }
+if (-not $ToVersion) {
+    # Read the expected version only. The application verifies the signed feed.
+    $envelope = Get-Content -LiteralPath (Join-Path $FeedDir 'release.json') -Raw | ConvertFrom-Json
+    $ToVersion = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($envelope.payload)) | ConvertFrom-Json).version
+}
+if ([version]$ToVersion -le [version]$FromVersion) { throw "The window test needs an upgrade from $FromVersion, got $ToVersion" }
 if (-not $FeedScript) { $FeedScript = Join-Path $PSScriptRoot 'preview-feed.ps1' }
 if (-not (Test-Path $FeedScript)) { $FeedScript = Join-Path (Split-Path $FeedDir -Parent) 'preview-feed.ps1' }
 $Work = Join-Path ([IO.Path]::GetTempPath()) ('bdf-gui-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
